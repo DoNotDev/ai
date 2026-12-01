@@ -41,6 +41,9 @@ vi.mock('../useAICost', () => ({
 
 import { useAIChat } from '../useAIChat';
 
+// Test fixture config: model id and pricing are the app's, any value works here.
+const config = { model: 'test-model', pricing: {} };
+
 const authState = {
   user: { id: 'u1' },
   status: 'ready',
@@ -54,7 +57,7 @@ describe('useAIChat auth header', () => {
   // Regression: the header read a non-existent user.accessToken and was always `Bearer `.
   it('sends the provider access token fetched at request time', async () => {
     getAccessToken.mockResolvedValue('tok-123');
-    renderHook(() => useAIChat(authState));
+    renderHook(() => useAIChat(authState, config));
 
     const req = await transportOptions.prepareSendMessagesRequest({
       messages: [],
@@ -66,7 +69,7 @@ describe('useAIChat auth header', () => {
 
   it('refuses to send without a token', async () => {
     getAccessToken.mockResolvedValue(null);
-    renderHook(() => useAIChat(authState));
+    renderHook(() => useAIChat(authState, config));
 
     await expect(
       transportOptions.prepareSendMessagesRequest({ messages: [] })

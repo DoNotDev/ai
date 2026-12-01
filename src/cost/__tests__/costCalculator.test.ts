@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 
+import type { AIModelPricingTable } from '@donotdev/core';
+
 import {
   calculateCost,
   mergeCosts,
@@ -7,33 +9,77 @@ import {
   EMPTY_COST,
 } from '../costCalculator';
 
+/**
+ * Test fixture price table (USD per 1M tokens). Ids and prices are arbitrary
+ * test data: the framework ships no model ids and no prices.
+ */
+const PRICING: AIModelPricingTable = {
+  'claude-opus-5-5': {
+    promptPer1M: 4.0,
+    completionPer1M: 20.0,
+    currency: 'usd',
+  },
+  'claude-sonnet-5-5': {
+    promptPer1M: 2.0,
+    completionPer1M: 10.0,
+    currency: 'usd',
+  },
+  'claude-haiku-5-5': {
+    promptPer1M: 0.1,
+    completionPer1M: 0.5,
+    currency: 'usd',
+  },
+  'gpt-4o': { promptPer1M: 2.5, completionPer1M: 10.0, currency: 'usd' },
+  'gpt-4o-mini': { promptPer1M: 0.15, completionPer1M: 0.6, currency: 'usd' },
+  'gpt-4.1': { promptPer1M: 2.0, completionPer1M: 8.0, currency: 'usd' },
+  'gpt-4.1-mini': { promptPer1M: 0.4, completionPer1M: 1.6, currency: 'usd' },
+  'o3-mini': { promptPer1M: 1.1, completionPer1M: 4.4, currency: 'usd' },
+  'gemini-2.0-flash': {
+    promptPer1M: 0.1,
+    completionPer1M: 0.4,
+    currency: 'usd',
+  },
+  'gemini-2.5-pro': {
+    promptPer1M: 1.25,
+    completionPer1M: 10.0,
+    currency: 'usd',
+  },
+  'gemini-2.5-flash': {
+    promptPer1M: 0.15,
+    completionPer1M: 0.6,
+    currency: 'usd',
+  },
+};
+
 describe('calculateCost', () => {
-  it('calculates cost for claude-sonnet-4 correctly', () => {
+  it('calculates cost for claude-sonnet-5-5 correctly', () => {
     const result = calculateCost(
       {
         promptTokens: 1_000_000,
         completionTokens: 1_000_000,
         totalTokens: 2_000_000,
       },
-      'claude-sonnet-4-20250514',
+      'claude-sonnet-5-5',
+      PRICING,
       4.0
     );
 
-    // $3.00 prompt + $15.00 completion = $18.00 provider cost
-    expect(result.providerCost).toBeCloseTo(18.0);
-    // $18.00 * 4 = $72.00 billed cost
-    expect(result.billedCost).toBeCloseTo(72.0);
+    // $2.00 prompt + $10.00 completion = $12.00 provider cost
+    expect(result.providerCost).toBeCloseTo(12.0);
+    // $12.00 * 4 = $48.00 billed cost
+    expect(result.billedCost).toBeCloseTo(48.0);
     expect(result.markup).toBe(4.0);
     expect(result.breakdown.promptTokens).toBe(1_000_000);
     expect(result.breakdown.completionTokens).toBe(1_000_000);
-    expect(result.breakdown.promptCost).toBeCloseTo(3.0);
-    expect(result.breakdown.completionCost).toBeCloseTo(15.0);
+    expect(result.breakdown.promptCost).toBeCloseTo(2.0);
+    expect(result.breakdown.completionCost).toBeCloseTo(10.0);
   });
 
   it('calculates cost for small token counts', () => {
     const result = calculateCost(
       { promptTokens: 500, completionTokens: 200, totalTokens: 700 },
       'gpt-4o-mini',
+      PRICING,
       4.0
     );
 
@@ -48,6 +94,7 @@ describe('calculateCost', () => {
     const result = calculateCost(
       { promptTokens: 1_000_000, completionTokens: 0, totalTokens: 1_000_000 },
       'gemini-2.0-flash',
+      PRICING,
       10.0
     );
 
@@ -60,7 +107,8 @@ describe('calculateCost', () => {
   it('handles zero tokens', () => {
     const result = calculateCost(
       { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-      'gpt-4o'
+      'gpt-4o',
+      PRICING
     );
 
     expect(result.providerCost).toBe(0);
@@ -71,27 +119,29 @@ describe('calculateCost', () => {
     expect(() =>
       calculateCost(
         { promptTokens: 100, completionTokens: 50, totalTokens: 150 },
-        'nonexistent-model'
+        'nonexistent-model',
+        PRICING
       )
-    ).toThrow('Unknown model for cost calculation: nonexistent-model');
+    ).toThrow("No pricing for model 'nonexistent-model'");
   });
 
   it('uses default markup of 4.0', () => {
     const result = calculateCost(
       { promptTokens: 1_000_000, completionTokens: 0, totalTokens: 1_000_000 },
-      'claude-opus-4-20250514'
+      'claude-opus-5-5',
+      PRICING
     );
 
-    // $15.00 * 4 = $60.00
-    expect(result.billedCost).toBeCloseTo(60.0);
+    // $4.00 * 4 = $16.00
+    expect(result.billedCost).toBeCloseTo(16.0);
     expect(result.markup).toBe(4.0);
   });
 
   it('calculates all supported models without error', () => {
     const models = [
-      'claude-sonnet-4-20250514',
-      'claude-haiku-4-5-20251001',
-      'claude-opus-4-20250514',
+      'claude-opus-5-5',
+      'claude-sonnet-5-5',
+      'claude-haiku-5-5',
       'gpt-4o',
       'gpt-4o-mini',
       'gpt-4.1',
@@ -105,7 +155,8 @@ describe('calculateCost', () => {
     for (const model of models) {
       const result = calculateCost(
         { promptTokens: 1000, completionTokens: 500, totalTokens: 1500 },
-        model
+        model,
+        PRICING
       );
       expect(result.providerCost).toBeGreaterThanOrEqual(0);
       expect(result.billedCost).toBeGreaterThanOrEqual(0);
@@ -118,11 +169,13 @@ describe('mergeCosts', () => {
     const a = calculateCost(
       { promptTokens: 100, completionTokens: 50, totalTokens: 150 },
       'gpt-4o',
+      PRICING,
       4.0
     );
     const b = calculateCost(
       { promptTokens: 200, completionTokens: 100, totalTokens: 300 },
       'gpt-4o',
+      PRICING,
       4.0
     );
 
@@ -139,11 +192,13 @@ describe('mergeCosts', () => {
     const a = calculateCost(
       { promptTokens: 100, completionTokens: 50, totalTokens: 150 },
       'gpt-4o',
+      PRICING,
       2.0
     );
     const b = calculateCost(
       { promptTokens: 100, completionTokens: 50, totalTokens: 150 },
       'gpt-4o',
+      PRICING,
       6.0
     );
 
@@ -154,7 +209,8 @@ describe('mergeCosts', () => {
   it('merges with EMPTY_COST', () => {
     const cost = calculateCost(
       { promptTokens: 1000, completionTokens: 500, totalTokens: 1500 },
-      'gpt-4o'
+      'gpt-4o',
+      PRICING
     );
 
     const merged = mergeCosts(EMPTY_COST, cost);

@@ -4,16 +4,21 @@
 /**
  * @fileoverview useAICost - Real-time cost tracking hook
  * @description Tracks cumulative AI cost across a conversation session.
- * Uses token pricing table and markup multiplier.
+ * Uses the app's price table and markup multiplier.
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.1.0
  * @author AMBROISE PARK Consulting
  */
 
 import { useState, useCallback } from 'react';
 
-import type { AICostResult, AIUsage } from '@donotdev/core';
+import type {
+  AICostResult,
+  AIModelPricingTable,
+  AIUsage,
+} from '@donotdev/core';
+import { DEFAULT_AI_MARKUP } from '@donotdev/core';
 
 import { calculateCost, mergeCosts, formatCost, EMPTY_COST } from './cost';
 
@@ -22,6 +27,8 @@ import { calculateCost, mergeCosts, formatCost, EMPTY_COST } from './cost';
 // =============================================================================
 
 export interface UseAICostConfig {
+  /** The app's price table (USD per 1M tokens); the framework ships none */
+  pricing: AIModelPricingTable;
   /** Markup multiplier (default: 4.0) */
   markup?: number;
 }
@@ -53,16 +60,21 @@ export interface UseAICostReturn {
  *
  * @example
  * ```typescript
- * const cost = useAICost({ markup: 4.0 });
+ * const cost = useAICost({
+ *   markup: 4.0,
+ *   // Example only: the app owns its model ids and keeps their prices current.
+ *   pricing: { 'my-model': { promptPer1M: 2, completionPer1M: 10, currency: 'usd' } },
+ * });
  * // After each AI response:
- * cost.recordUsage({ promptTokens: 100, completionTokens: 50, totalTokens: 150 }, 'claude-sonnet-4-20250514');
+ * cost.recordUsage({ promptTokens: 100, completionTokens: 50, totalTokens: 150 }, 'my-model');
  * // Display:
  * console.log(cost.formattedCost);       // "$0.0020"
  * console.log(cost.formattedBilledCost); // "$0.0080"
  * ```
  */
-export function useAICost(config?: UseAICostConfig): UseAICostReturn {
-  const markup = config?.markup ?? 4.0;
+export function useAICost(config: UseAICostConfig): UseAICostReturn {
+  const markup = config.markup ?? DEFAULT_AI_MARKUP;
+  const { pricing } = config;
 
   const [lastCost, setLastCost] = useState<AICostResult | null>(null);
   const [sessionCost, setSessionCost] = useState<AICostResult>(EMPTY_COST);
@@ -70,7 +82,7 @@ export function useAICost(config?: UseAICostConfig): UseAICostReturn {
   const recordUsage = useCallback(
     (usage: AIUsage, model: string) => {
       try {
-        const cost = calculateCost(usage, model, markup);
+        const cost = calculateCost(usage, model, pricing, markup);
         setLastCost(cost);
         setSessionCost((prev) => mergeCosts(prev, cost));
       } catch (e) {
@@ -82,7 +94,7 @@ export function useAICost(config?: UseAICostConfig): UseAICostReturn {
         );
       }
     },
-    [markup]
+    [markup, pricing]
   );
 
   const reset = useCallback(() => {

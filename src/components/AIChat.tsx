@@ -24,7 +24,7 @@ import {
   Textarea,
 } from '@donotdev/components';
 import type { AIUsage } from '@donotdev/core';
-import { useTranslation } from '@donotdev/core';
+import { formatDate, useTranslation } from '@donotdev/core';
 
 import { useAI } from '../useAI';
 import { useAIAuth } from '../useAIAuth';
@@ -36,8 +36,8 @@ export interface AIChatProps {
   systemPrompt?: string;
   /** Placeholder text for the input */
   placeholder?: string;
-  /** AI configuration */
-  config?: UseAIChatConfig;
+  /** AI configuration (model + pricing are the app's) */
+  config: UseAIChatConfig;
   /** Show token usage after each response (default: false - admin feature) */
   showUsage?: boolean;
   /** Show model/provider badge (default: false - admin feature) */
@@ -84,14 +84,14 @@ export function AIChat({
   onError,
   className,
 }: AIChatProps) {
-  const { t } = useTranslation('ai');
+  const { t, language } = useTranslation('ai');
   const authState = useAIAuth();
   const scrollRef = useRef<HTMLDivElement>(null);
 
   // Merge systemPrompt into config
   const mergedConfig: UseAIChatConfig = {
     ...config,
-    systemPrompt: systemPrompt || config?.systemPrompt,
+    systemPrompt: systemPrompt || config.systemPrompt,
     onUsage,
     onError,
   };
@@ -178,7 +178,11 @@ export function AIChat({
                   </Text>
                   {showTimestamps && msg.createdAt && (
                     <Text variant="muted" level="caption">
-                      {new Date(msg.createdAt).toLocaleTimeString()}
+                      {formatDate(msg.createdAt, language, {
+                        hour: 'numeric',
+                        minute: 'numeric',
+                        second: 'numeric',
+                      })}
                     </Text>
                   )}
                 </Stack>

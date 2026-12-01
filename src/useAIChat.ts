@@ -20,6 +20,7 @@ import { useCallback, useMemo, useRef, useState } from 'react';
 
 import type {
   AICostResult,
+  AIModelPricingTable,
   AIMessage,
   AIToolCall,
   AIToolDefinition,
@@ -63,8 +64,10 @@ export interface UseAIChatConfig {
   systemPrompt?: string;
   /** AI provider */
   provider?: string;
-  /** Model ID */
-  model?: string;
+  /** Model ID sent with each request (must be the route's model or in its `allowedModels`) */
+  model: string;
+  /** The app's price table (USD per 1M tokens); the framework ships none */
+  pricing: AIModelPricingTable;
   /** Max output tokens */
   maxTokens?: number;
   /** Temperature */
@@ -131,13 +134,14 @@ export interface UseAIChatReturn {
  * const authState = useAIAuth();
  * const { messages, append, stop, isLoading, cost } = useAIChat(authState, {
  *   provider: 'anthropic',
- *   model: 'claude-sonnet-4-20250514',
+ *   model: 'my-model', // app configuration, never a framework default
+ *   pricing: { 'my-model': { promptPer1M: 2, completionPer1M: 10, currency: 'usd' } }, // example, keep current
  * });
  * ```
  */
 export function useAIChat(
   authState: AIAuthState,
-  config?: UseAIChatConfig
+  config: UseAIChatConfig
 ): UseAIChatReturn {
   const user = authState.user;
   const authReady = authState.status === FEATURE_STATUS.READY;
@@ -146,7 +150,10 @@ export function useAIChat(
 
   const isAvailable = isClient() && authReady && !!user && canProceed;
 
-  const costTracking = useAICost({ markup: config?.markup });
+  const costTracking = useAICost({
+    markup: config.markup,
+    pricing: config.pricing,
+  });
 
   // Latest request options and translator, read when each request is sent: the
   // transport is created once, the config can change between renders.
@@ -154,16 +161,16 @@ export function useAIChat(
   requestRef.current = {
     t,
     options: {
-      provider: config?.provider,
-      model: config?.model,
-      maxTokens: config?.maxTokens,
-      temperature: config?.temperature,
-      systemPrompt: config?.systemPrompt,
-      tools: config?.tools,
+      provider: config.provider,
+      model: config.model,
+      maxTokens: config.maxTokens,
+      temperature: config.temperature,
+      systemPrompt: config.systemPrompt,
+      tools: config.tools,
     },
   };
 
-  const api = config?.api || '/api/ai/chat';
+  const api = config.api || '/api/ai/chat';
   const transport = useMemo(
     () =>
       new DefaultChatTransport<ChatUIMessage>({
@@ -201,15 +208,12 @@ export function useAIChat(
     onFinish: ({ message }) => {
       const usageData = message.metadata?.usage;
       if (usageData) {
-        costTracking.recordUsage(
-          usageData,
-          config?.model || 'claude-sonnet-4-20250514'
-        );
-        config?.onUsage?.(usageData);
+        costTracking.recordUsage(usageData, config.model);
+        config.onUsage?.(usageData);
       }
     },
     onError: (err: Error) => {
-      config?.onError?.(err);
+      config.onError?.(err);
     },
   });
 
@@ -220,7 +224,7 @@ export function useAIChat(
   const append = useCallback(
     (content: string) => {
       if (!isAvailable) {
-        config?.onError?.(new Error(t('errors.not_available')));
+        config.onError?.(new Error(t('errors.not_available')));
         return;
       }
       void sendMessage({ text: content });
@@ -237,7 +241,7 @@ export function useAIChat(
     (e?: React.FormEvent) => {
       e?.preventDefault();
       if (!isAvailable) {
-        config?.onError?.(new Error(t('errors.not_available')));
+        config.onError?.(new Error(t('errors.not_available')));
         return;
       }
       const text = input.trim();

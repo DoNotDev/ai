@@ -49,8 +49,8 @@ import { useAIChat } from './useAIChat';
  */
 export function useAI<K extends keyof AIAPI>(
   key: K,
-  authState?: AIAuthState,
-  config?: UseAIChatConfig
+  authState: AIAuthState | undefined,
+  config: UseAIChatConfig
 ): AIAPI[K] {
   const chatState = useAIChat(
     authState ?? { user: null, status: 'degraded' as const },
