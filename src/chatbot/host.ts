@@ -15,10 +15,14 @@
  * @author AMBROISE PARK Consulting
  */
 
-import type { ChatFacts } from '@donotdev/core';
+import type { ChatFacts, ChatText } from '@donotdev/core';
 
 import type { ChatTextParams } from './react/helpers';
-import type { ChatBotWidgetOptions, ChatCardRenderer } from './react/types';
+import type {
+  ChatAvatar,
+  ChatBotWidgetOptions,
+  ChatCardRenderer,
+} from './react/types';
 import type { ChatActionHandler, ChatResolver } from './types';
 
 /**
@@ -97,4 +101,58 @@ export function getChatbotHostHook(): UseChatbotHost {
 /** Whether the app registered a host (`registerChatbotHost`). */
 export function hasChatbotHost(): boolean {
   return registered !== null;
+}
+
+/**
+ * How the launcher looks, known before the bot's code loads: the framework renders the launcher
+ * in the server HTML, so it cannot come from the host hook (a hook of live app state that runs
+ * only once the bot's code is loaded).
+ */
+export interface ChatbotLauncherOptions {
+  /**
+   * Avatar of the launcher and, small, of the panel header (`placement`). Rendered in the server
+   * HTML: a pure component of static data, with the idle motion in CSS. Default: the framework's
+   * bot icon.
+   */
+  avatar?: ChatAvatar;
+  /** Accessible name of the launcher (`ns:key` quotes another namespace). Default: `ai:chatbot.defaults.launcher`. */
+  label?: ChatText;
+  /**
+   * Load the bot's code this many milliseconds after the page loaded, without a tap. Needed for
+   * what only the running bot can do on its own: the host's `teaser` (set it to the teaser's
+   * delay) and `widget.defaultOpen`. Absent (the default): the code loads on intent only (a tap,
+   * or the pointer or focus reaching the launcher).
+   */
+  preloadAfterMs?: number;
+}
+
+const builtinLauncher: ChatbotLauncherOptions = {};
+let registeredLauncher: ChatbotLauncherOptions = builtinLauncher;
+
+/**
+ * Registers how the launcher looks (avatar, label, preload). Call it once at module load, next to
+ * `registerChatbotHost`. Not registered: the framework's bot icon and `ai:chatbot.defaults.launcher`.
+ *
+ * @param options - Launcher options
+ *
+ * @example
+ * ```ts
+ * registerChatbotLauncher({
+ *   avatar: ({ placement, speaking, t }) => <ShopAvatar placement={placement} speaking={speaking} label={t('shop:chat.title')} />,
+ *   label: { key: 'shop:chat.launcher' },
+ *   preloadAfterMs: 8000, // the host's teaser shows after 8 s: its code must be there
+ * });
+ * ```
+ */
+export function registerChatbotLauncher(options: ChatbotLauncherOptions): void {
+  registeredLauncher = options;
+}
+
+/**
+ * The registered launcher options (empty when none: the framework's defaults).
+ *
+ * @returns Launcher options
+ */
+export function getChatbotLauncher(): ChatbotLauncherOptions {
+  return registeredLauncher;
 }

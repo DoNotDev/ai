@@ -4,7 +4,8 @@
 /**
  * @fileoverview ChatBot (the published bot, SSOT component)
  * @description The bot of the app, from its config: `appConfig.ai.chatbot` names the bot; the
- * framework mounts `<ChatBot />` on every page (`@donotdev/ui` layouts, lazy chunk). It reads the
+ * framework mounts the bot on every page (`ChatBotMount`: the launcher in the server HTML, this
+ * runtime loaded on intent, `@donotdev/ui` layouts). It reads the
  * visitor's session facts (role, tier, signed in: `@donotdev/auth` when installed), the app's
  * registered host (`registerChatbotHost`), and the visitor's release through the CRUD layer
  * (their role's and tier's cut of the latest version, their language: one row, read in the
@@ -50,7 +51,7 @@ import { useCrudList } from '@donotdev/crud';
 import { chatbotReleaseEntity } from '../../entities';
 import { chatTreeDocumentFromRelease } from '../audience';
 import { findChatHostMismatches } from '../contract';
-import { getChatbotHostHook } from '../host';
+import { getChatbotHostHook, getChatbotLauncher } from '../host';
 import type { ChatbotHost } from '../host';
 import { callChatRoute, createChatRouter } from '../route';
 import { appendChatTurns, chatReleaseQuery } from '../storage';
@@ -218,25 +219,37 @@ function ChatBotRuntime({ config }: { config: AIChatbotConfig }) {
   // `staleTime: 0` refetches on mount whatever a page's cache holds. The bot renders nothing on
   // the server anyway.
   const inBrowser = useSyncExternalStore(subscribeNever, onClient, onServer);
-  // Only the current audience's release is ever read: once read, its query is disabled (a session
-  // change resets the cache, which would refetch the old audience's query before the new one
-  // takes over: a wasted read and a stale flash). A new audience (role, tier, language) is a new
-  // key, read once.
+  // Only the current audience's release is ever read: once read, the bot keeps the row and its
+  // query is disabled (a session change resets the cache, which would refetch the old audience's
+  // query before the new one takes over: a wasted read and a stale flash). The kept row is the
+  // answer, never the disabled query's data: the CRUD key also follows the session scope, so a
+  // disabled query can come back empty and not loading (read as "no release", the bot hidden).
+  // A new audience (role, tier, language) is a new key, read once.
   const audienceKey = [bot, language, audience.role, audience.tier].join('\n');
-  const [settledKey, setSettledKey] = useState<string | null>(null);
+  const [settled, setSettled] = useState<{ key: string; row: unknown } | null>(null);
+  const kept = settled?.key === audienceKey ? settled : null;
   const list = useCrudList(chatbotReleaseEntity, {
     queryOptions: chatReleaseQuery(bot, language, audience),
     clientSort: null,
-    enabled: inBrowser && visitor.ready && settledKey !== audienceKey,
+    enabled: inBrowser && visitor.ready && kept === null,
     staleTime: 0,
   });
   // A cached copy being refetched is not an answer yet (it may be a stale empty one).
-  const reading = !inBrowser || list.loading || list.fetching;
-  const read = releaseOf(reading ? undefined : list.items[0], list.error ?? null);
+  const reading = kept === null && (!inBrowser || list.loading || list.fetching);
+  const fetched = reading ? undefined : list.items[0];
+  const read = kept
+    ? releaseOf(kept.row, null)
+    : releaseOf(fetched, list.error ?? null);
   const readDone =
-    inBrowser && visitor.ready && !reading && !list.error && list.items[0] !== undefined;
+    kept === null &&
+    inBrowser &&
+    visitor.ready &&
+    !reading &&
+    !list.error &&
+    fetched !== undefined;
   useEffect(() => {
-    if (readDone) setSettledKey(audienceKey);
+    if (readDone) setSettled({ key: audienceKey, row: fetched });
+    // `fetched` is the row of this read: set once, when the read is done.
   }, [readDone, audienceKey]);
   const release = read.release;
   const document = release ? chatTreeDocumentFromRelease(release) : null;
@@ -367,6 +380,8 @@ function ChatBotRuntime({ config }: { config: AIChatbotConfig }) {
       key={`${current.release.version}\n${current.release.role}\n${current.release.tier}\n${current.release.language}`}
       busy={busy}
       {...widget}
+      launcher={false}
+      avatar={getChatbotLauncher().avatar}
       restartOnFacts={[...SESSION_RESTART_FACTS, ...(widget.restartOnFacts ?? [])]}
       headless={config.ui === 'headless'}
       tenant={current.tenant}

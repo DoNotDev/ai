@@ -4,7 +4,8 @@
  * @fileoverview Chat tree editor entry (`@donotdev/ai/chatbot/editor`)
  * @description Visual editor of a decision tree (admin, client only), built on React Flow
  * (`@xyflow/react`, optional peer: only this entry imports it) and its base stylesheet. Also the
- * editor's pure parts: layout, edits, condition sentences, store. Documents and the audience cut are in `@donotdev/ai/chatbot`, the
+ * editor's pure parts: layout, edits, condition sentences, store (with undo / redo), workshop mode
+ * (cards, edits, layout, keys of `ChatTreeWorkshop`). Documents and the audience cut are in `@donotdev/ai/chatbot`, the
  * storage calls in `@donotdev/ai/chatbot/admin`.
  *
  * @version 0.1.0
@@ -13,14 +14,25 @@
  */
 
 export { ChatTreeEditor } from './ChatTreeEditor';
-export type { ChatTreeEditorProps } from './ChatTreeEditor';
+export type {
+  ChatTreeEditorProps,
+  ChatTreeWorkshopOptions,
+} from './ChatTreeEditor';
 export type {
   ChatEditorContext,
   ChatEditorOption,
   ChatEditorParam,
 } from './context';
-export { useChatTreeEditorStore } from './store';
-export type { ChatTreeEditorErrorKind, ChatTreeEditorState } from './store';
+export {
+  CHAT_EDITOR_HISTORY_MAX,
+  chatbotDocumentSource,
+  useChatTreeEditorStore,
+} from './store';
+export type {
+  ChatTreeDocumentSource,
+  ChatTreeEditorErrorKind,
+  ChatTreeEditorState,
+} from './store';
 export {
   CHAT_EDITOR_ID_PATTERN,
   CHAT_EDITOR_PROMPT_MAX_LENGTH,
@@ -67,3 +79,31 @@ export type {
   ChatEditorFact,
   ChatEditorTranslate,
 } from './conditions';
+export {
+  CHAT_WORKSHOP_KINDS,
+  CHAT_WORKSHOP_NODE_KINDS,
+  addChatWorkshopCard,
+  createChatWorkshopRoot,
+  estimateChatWorkshopCardHeight,
+  freeChatWorkshopId,
+  getChatWorkshopCommand,
+  getChatWorkshopNeighbour,
+  getChatWorkshopTree,
+  isChatWorkshopCardToFinish,
+  layoutChatWorkshop,
+  linkChatWorkshopGoTo,
+  listChatWorkshopToFinish,
+  moveChatWorkshopCard,
+  removeChatWorkshopCard,
+  setChatWorkshopKind,
+} from './workshop';
+export type {
+  ChatWorkshopCard,
+  ChatWorkshopCommand,
+  ChatWorkshopKey,
+  ChatWorkshopKind,
+  ChatWorkshopLayoutOptions,
+  ChatWorkshopNodeKind,
+  ChatWorkshopToFinish,
+  ChatWorkshopTree,
+} from './workshop';

@@ -4,7 +4,7 @@
  * @fileoverview Chat widget helpers
  * @description Pure helpers of the chat widget: form validity, answers, which message holds
  * the live menu or form, whether a rating follow-up waits, live-announcement source,
- * facts comparison, link splitting, plain-text transcript and its file name, tenant text translation, and the WhatsApp-like transcript layout (sender groups,
+ * facts comparison, link splitting, plain-text transcript and its file name, tenant text translation, the typing pace of bot messages, and the WhatsApp-like transcript layout (sender groups,
  * day pills, ticks, reply buttons or list). No React, no DOM.
  *
  * @version 0.1.0
@@ -254,6 +254,105 @@ export function textsOf(outputs: readonly ChatOutput[]): ChatText[] {
     }
   }
   return texts;
+}
+
+/**
+ * Typing pace of the web window (owner decision 2026-12-02, C3): a bot message never appears
+ * instantly; the typing dots show first, for a time that grows with its text (Gnewuch et al.,
+ * ECIS 2018: dynamic delays raise satisfaction over instant answers), `baseMs + perCharMs` per
+ * character, kept between `minMs` and `maxMs`. The engine is untouched: other channels (MCP,
+ * headless UIs) stay instant.
+ */
+export const CHAT_PACE = {
+  minMs: 1000,
+  maxMs: 3000,
+  baseMs: 600,
+  perCharMs: 15,
+} as const;
+
+/**
+ * Typing time of one message: `0` for the visitor's, a message that shows nothing (an action
+ * alone), a lookup still pending (its bubble shows its own dots) and an error (it follows real
+ * work); else {@link CHAT_PACE} on the length of its translated texts.
+ *
+ * @param message - Transcript message
+ * @param translate - Tenant text to the visitor's language
+ * @returns Milliseconds of typing dots before it shows
+ */
+export function getPaceDelay(
+  message: ChatMessage,
+  translate: (text: ChatText) => string
+): number {
+  if (message.actor !== 'bot' || !isShownMessage(message)) return 0;
+  if (message.outputs.some((o) => o.type === 'pending' || o.type === 'error')) {
+    return 0;
+  }
+  let chars = 0;
+  for (const text of textsOf(message.outputs)) chars += translate(text).length;
+  return Math.min(
+    CHAT_PACE.maxMs,
+    Math.max(CHAT_PACE.minMs, CHAT_PACE.baseMs + chars * CHAT_PACE.perCharMs)
+  );
+}
+
+/**
+ * Whether a message shows the moment it exists, with no typing dots: the visitor's own (sent, it
+ * shows, like WhatsApp) and a bot message that does something (an `action` output: the login
+ * sheet, the cart, a hand-over open at once, so their message shows with them; owner 2026-12-02).
+ * Decided by the message's outputs, never by a prop or the tree.
+ */
+function isInstantMessage(message: ChatMessage): boolean {
+  return (
+    message.actor === 'user' ||
+    message.outputs.some((output) => output.type === 'action')
+  );
+}
+
+/**
+ * When each message may show (epoch ms, same order): its creation time, or the previous
+ * message's show time plus its own typing time when later. The first bot message waits its typing
+ * time from its creation; work the bot already did (a lookup, an AI answer) counts as typing
+ * time, so a slow answer gets no extra wait. An instant message (the visitor's, one with an
+ * action) shows at its creation time, and the messages after it are timed from it. A restored
+ * conversation's times are past: it shows at once.
+ *
+ * @param messages - Transcript
+ * @param delayOf - Typing time of a message ({@link getPaceDelay})
+ * @returns Show time of each message
+ */
+export function getRevealTimes(
+  messages: readonly ChatMessage[],
+  delayOf: (message: ChatMessage) => number
+): number[] {
+  const times: number[] = [];
+  let previous: number | null = null;
+  for (const message of messages) {
+    const at = Date.parse(message.at);
+    const time: number = isInstantMessage(message)
+      ? at
+      : previous === null
+        ? at + delayOf(message)
+        : Math.max(at, previous + delayOf(message));
+    times.push(time);
+    previous = time;
+  }
+  return times;
+}
+
+/**
+ * How many messages show at `now`: up to the last one whose show time has come, so an instant
+ * message (its time has come) shows with everything before it.
+ *
+ * @param times - {@link getRevealTimes} of the transcript
+ * @param now - Epoch ms
+ * @returns Length of the shown prefix
+ */
+export function getShownCount(times: readonly number[], now: number): number {
+  let count = 0;
+  for (let i = 0; i < times.length; i += 1) {
+    if (times[i]! <= now) count = i + 1;
+  }
+  return count;
 }
 
 /** What the live region announces: the bot texts since the last visitor message. */

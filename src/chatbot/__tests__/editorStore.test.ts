@@ -26,7 +26,9 @@ vi.mock('../storage', () => ({
 }));
 
 import { createEmptyChatTreeDocument } from '../document';
+import { addChatNode, removeChatNode, setChatText } from '../editor/edits';
 import { useChatTreeEditorStore } from '../editor/store';
+import type { ChatTreeDocumentSource } from '../editor/store';
 import * as storage from '../storage';
 
 const fixture: ChatTreeDocument = {
@@ -112,6 +114,73 @@ describe('chat tree editor store', () => {
     expect(fixture.tree.nodes.bye).toBeUndefined();
   });
 
+  it('undoes and redoes edits one at a time (a compound edit is one step); a new edit clears redo', () => {
+    state().open(fixture, fixture);
+    expect(state().undo()).toBe(false);
+    expect(
+      state().edit(
+        (draft) =>
+          setChatText(
+            addChatNode(draft, 'bye', 'message'),
+            null,
+            'en',
+            'bye.text',
+            'Bye'
+          ).document
+      )
+    ).toBe(true);
+    const added = state().draft;
+    expect(added?.tree.nodes.bye).toBeDefined();
+    expect(added?.messages.en?.['bye.text']).toBe('Bye');
+    expect(state().setText('en', 'bye.text', 'Bye!')).toEqual([]);
+    expect(state().past).toHaveLength(2);
+
+    expect(state().undo()).toBe(true);
+    expect(state().draft).toBe(added);
+    expect(state().undo()).toBe(true);
+    expect(state().draft).toBe(fixture);
+    expect(state().redo()).toBe(true);
+    expect(state().draft).toBe(added);
+    expect(state().future).toHaveLength(1);
+
+    state().addNode('later', 'message');
+    expect(state().future).toHaveLength(0);
+    expect(state().redo()).toBe(false);
+  });
+
+  it('keeps the text edits of one group as one undo step (a title typed live)', () => {
+    state().open(fixture, fixture);
+    state().setText('en', 'menu.a', 'O', 'title:a:1');
+    state().setText('en', 'menu.a', 'Ord', 'title:a:1');
+    state().setText('en', 'menu.a', 'Orders', 'title:a:1');
+    expect(state().past).toHaveLength(1);
+    // Another group, or any other edit, starts a new step.
+    state().setText('en', 'menu.title', 'Hi', 'title:menu:2');
+    expect(state().past).toHaveLength(2);
+    state().addNode('later', 'message');
+    state().setText('en', 'menu.title', 'Hello', 'title:menu:2');
+    expect(state().past).toHaveLength(4);
+    state().undo();
+    state().undo();
+    state().undo();
+    expect(state().draft?.messages.en?.['menu.a']).toBe('Orders');
+    expect(state().draft?.messages.en?.['menu.title']).toBe('Menu');
+    state().undo();
+    expect(state().draft).toBe(fixture);
+    // After an undo the same group no longer continues: a new step.
+    state().setText('en', 'menu.a', 'B', 'title:a:1');
+    expect(state().past).toHaveLength(1);
+  });
+
+  it('refuses an edit that throws: draft unchanged, nothing to undo, error flagged', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    state().open(fixture, fixture);
+    expect(state().edit((draft) => removeChatNode(draft, 'hello'))).toBe(false);
+    expect(state().draft).toBe(fixture);
+    expect(state().past).toHaveLength(0);
+    expect(state().error).toBe('edit');
+  });
+
   it('refuses a text that drops a placeholder and reports it', () => {
     state().open(fixture, fixture);
     expect(state().setText('en', 'hello', 'Hello')).toEqual(['name']);
@@ -140,6 +209,36 @@ describe('chat tree editor store', () => {
     expect(mem.rows.draft?.messages.en?.['menu.a']).toBe('Orders');
     expect(mem.rows.draft?.contract).toEqual(contract);
     expect(state().dirty).toBe(false);
+  });
+
+  it('loads, saves and publishes through a host source instead of the bot rows', async () => {
+    const rows: { draft?: ChatTreeDocument; published?: ChatTreeDocument } = {
+      draft: { ...fixture, tenantId: 'client-7' },
+    };
+    const source: ChatTreeDocumentSource = {
+      load: vi.fn(async () => ({
+        draft: rows.draft ?? null,
+        published: rows.published ?? null,
+      })),
+      saveDraft: vi.fn(async (document: ChatTreeDocument) => {
+        rows.draft = document;
+      }),
+      publish: vi.fn(async (document: ChatTreeDocument) => {
+        rows.published = { ...document, version: 9 };
+        return rows.published;
+      }),
+    };
+    await state().load('shop', source);
+    expect(state().draft).toBe(rows.draft);
+    expect(state().source).toBe(source);
+    state().setText('en', 'menu.a', 'Orders');
+    expect(await state().saveDraft(contract)).toBe(true);
+    expect(rows.draft?.messages.en?.['menu.a']).toBe('Orders');
+    expect(await state().publish(contract)).toEqual(rows.published);
+    expect(state().base?.version).toBe(9);
+    expect(storage.loadChatDraft).not.toHaveBeenCalled();
+    expect(storage.saveChatDraft).not.toHaveBeenCalled();
+    expect(storage.publishChatDocument).not.toHaveBeenCalled();
   });
 
   it('blocks publishing while the draft has problems', async () => {

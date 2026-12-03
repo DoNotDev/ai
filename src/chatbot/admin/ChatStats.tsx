@@ -3,31 +3,31 @@
 
 /**
  * @fileoverview Bot statistics (admin)
- * @description How the app's bot performs over the last 7, 30 or 90 days. From its conversations
- * (computed from the stored turns, `chatConversationsFromTurns`): first, what visitors said went
- * wrong after a poor end rating (each linked to its conversation with `conversationHref`); then
- * how many, how they ended (answered, handed to a person, action, abandoned), the end rating
+ * @description How the app's bot performs over a period (7, 30 or 90 days, the caller's). Key
+ * figures first, then the tables in an accordion (the poor ratings and unanswered questions
+ * open, the breakdowns closed). From its conversations (computed from the stored turns,
+ * `chatConversationsFromTurns`): what visitors said went wrong after a poor end rating (each
+ * opens its conversation, `onOpenConversation`); how many, how they ended (answered, handed to a person, action, abandoned), the end rating
  * (1-3), and the same outcomes by audience, device, entry and tree version. From its stored
  * turns: typed questions the tree did not answer (what it does not cover yet), model
  * cost and calls, per-step counts by published version, answers
  * per level. Figures: `summarizeChatConversations`, `summarizeChatTurns`,
  * `summarizeChatStepsByVersion`. Read-only, client only.
  *
- * @version 0.2.0
+ * @version 0.3.0
  * @since 0.3.3
  * @author AMBROISE PARK Consulting
  */
 
-import { useState } from 'react';
 import type { ReactNode } from 'react';
 
 import {
+  Accordion,
   Alert,
   Button,
   Card,
   DataTable,
   Grid,
-  Section,
   Skeleton,
   Stack,
   Text,
@@ -97,25 +97,26 @@ interface BreakdownRow extends Record<string, unknown> {
 interface CommentRow extends Record<string, unknown> {
   id: string;
   comment: string;
-  score: number;
+  score: string;
   at: string;
+  conversation: string;
   conversationId: string;
 }
 
 /** Props of {@link ChatStats}. */
 export interface ChatStatsProps {
+  /** Period read, in days. */
+  days: ChatAdminPeriodDays;
   /**
    * Summary options. Default: the fallback node of the latest published tree (unanswered typed
    * questions) and the contract's actions flagged `handoff` (`appConfig.ai.chatbot.contract`).
    */
   summary?: ChatTurnsSummaryOptions;
   /**
-   * Link of a conversation on the app's conversations page (`ChatConversations` opens the one
-   * its URL names: `?conversation=<id>&days=<period>`, `CHAT_CONVERSATION_QUERY`), e.g.
-   * `(id, days) => \`/admin/chatbot/conversations?conversation=${id}&days=${days}\``. Absent:
-   * comments show the short conversation id, no link.
+   * Opens a conversation (a poor-rating comment's row): `ChatbotAdminTemplate` shows it in the
+   * conversations tab. Absent: the comments do not open.
    */
-  conversationHref?: (conversationId: string, days: ChatAdminPeriodDays) => string;
+  onOpenConversation?: (conversationId: string) => void;
 }
 
 /** A period choice (7, 30, 90 days). */
@@ -163,45 +164,22 @@ function Kpi({ label, value }: { label: string; value: string }) {
   );
 }
 
-function Block({
-  title,
-  hint,
-  children,
-}: {
-  title: string;
-  hint?: string;
-  children: ReactNode;
-}) {
-  return (
-    <Section title={title} textAlign="start">
-      <Stack gap="medium">
-        {children}
-        {hint ? (
-          <Text level="small" variant="muted">
-            {hint}
-          </Text>
-        ) : null}
-      </Stack>
-    </Section>
-  );
-}
-
 function Figures({
   summary,
   conv,
   turns,
   options,
-  days,
-  conversationHref,
+  onOpenConversation,
 }: {
   summary: ChatTurnsSummary;
   conv: ChatConversationsSummary;
   turns: readonly ChatStoredTurn[];
   options: ChatTurnsSummaryOptions;
-  days: ChatAdminPeriodDays;
-  conversationHref: ChatStatsProps['conversationHref'];
+  onOpenConversation: ChatStatsProps['onOpenConversation'];
 }) {
   const { t, language } = useTranslation('ai');
+  const when = (at: string) =>
+    formatDate(at, language, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
   const k = (key: string, params?: Record<string, unknown>) =>
     t(`chatbotAdmin.stats.${key}`, params);
   const { typed } = summary;
@@ -250,8 +228,9 @@ function Figures({
     .map((c) => ({
       id: c.conversationId,
       comment: c.comment,
-      score: c.score,
+      score: t(`chatbot.csat.scores.${c.score}`),
       at: c.at,
+      conversation: shortConversationId(c.conversationId),
       conversationId: c.conversationId,
     }));
 
@@ -290,77 +269,37 @@ function Figures({
     ),
   ];
   const commentColumns: TableColumn<CommentRow>[] = [
-    { key: 'comment', title: k('columns.comment'), render: (_, row) => row.comment },
-    {
-      key: 'score',
-      title: k('columns.score'),
-      render: (_, row) => t(`chatbot.csat.scores.${row.score}`),
-    },
-    {
-      key: 'at',
-      title: k('columns.date'),
-      render: (_, row) =>
-        formatDate(row.at, language, {
-          day: 'numeric',
-          month: 'short',
-          hour: '2-digit',
-          minute: '2-digit',
-        }),
-    },
-    {
-      key: 'conversation',
-      title: k('columns.conversation'),
-      render: (_, row) =>
-        conversationHref ? (
-          <Button
-            variant="link"
-            render={({ children, ...props }) => (
-              <a {...props} href={conversationHref(row.conversationId, days)}>
-                {children}
-              </a>
-            )}
-          >
-            {shortConversationId(row.conversationId)}
-          </Button>
-        ) : (
-          shortConversationId(row.conversationId)
-        ),
-    },
+    { key: 'comment', title: k('columns.comment'), dataIndex: 'comment', lines: 2 },
+    { key: 'score', title: k('columns.score'), dataIndex: 'score' },
+    { key: 'at', title: k('columns.date'), dataIndex: 'at', render: (value) => when(String(value)) },
+    { key: 'conversation', title: k('columns.conversation'), dataIndex: 'conversation' },
   ];
   const unmatchedColumns: TableColumn<UnmatchedRow>[] = [
-    { key: 'text', title: k('columns.text'), render: (_, row) => row.text },
-    {
-      key: 'at',
-      title: k('columns.date'),
-      render: (_, row) =>
-        formatDate(row.at, language, {
-          day: 'numeric',
-          month: 'short',
-          hour: '2-digit',
-          minute: '2-digit',
-        }),
-    },
-    {
-      key: 'conversation',
-      title: k('columns.conversation'),
-      render: (_, row) => row.conversation,
-    },
+    { key: 'text', title: k('columns.text'), dataIndex: 'text', lines: 2 },
+    { key: 'at', title: k('columns.date'), dataIndex: 'at', render: (value) => when(String(value)) },
+    { key: 'conversation', title: k('columns.conversation'), dataIndex: 'conversation' },
   ];
+  // One accordion item: the table, then its hint.
+  const group = (value: string, title: string, table: ReactNode, hint?: string) => ({
+    value,
+    trigger: title,
+    content: (
+      <Stack gap="medium">
+        {table}
+        {hint ? (
+          <Text level="small" variant="muted">
+            {hint}
+          </Text>
+        ) : null}
+      </Stack>
+    ),
+  });
+  const openConversation = onOpenConversation
+    ? (row: CommentRow) => onOpenConversation(row.conversationId)
+    : undefined;
 
   return (
     <Stack gap="large">
-      <Block title={k('comments.title')} hint={k('comments.hint')}>
-        {commentRows.length === 0 ? (
-          <Text variant="muted">{k('comments.empty')}</Text>
-        ) : (
-          <DataTable
-            data={commentRows}
-            columns={commentColumns}
-            getRowId={(row) => row.id}
-            searchable={false}
-          />
-        )}
-      </Block>
       <Grid cols={[2, 2, 3, 3]} gap="tight">
         <Kpi label={k('kpi.conversations')} value={String(conv.conversations)} />
         <Kpi label={k('kpi.answered')} value={percentOf(conv.answered)} />
@@ -391,71 +330,93 @@ function Figures({
           }
         />
       </Grid>
-      <Block
-        title={k('unmatched.title')}
-        hint={
-          unmatchedRows.length > 0
-            ? k('unmatched.hint', { count: unmatchedRows.length })
-            : undefined
-        }
-      >
-        {unmatchedRows.length === 0 ? (
-          <Text variant="muted">{k('unmatched.empty')}</Text>
-        ) : (
-          <DataTable
-            data={unmatchedRows}
-            columns={unmatchedColumns}
-            getRowId={(row) => row.id}
-            searchable={false}
-          />
-        )}
-      </Block>
-      {(
-        [
-          ['audience', conv.by.audience],
-          ['device', conv.by.device],
-          ['entry', conv.by.entry],
-          ['version', conv.by.version],
-        ] as const
-      ).map(([dimension, rows]) => (
-        <Block key={dimension} title={k(`by.${dimension}`)}>
-          <DataTable
-            data={breakdownRows(dimension, rows)}
-            columns={breakdownColumns(k(`by.${dimension}Column`))}
-            getRowId={(row) => row.id}
-            searchable={false}
-            sortable={false}
-          />
-        </Block>
-      ))}
-      <Block title={k('nodes.title')}>
-        <DataTable
-          data={nodeRows}
-          columns={stepColumns}
-          getRowId={(row) => row.id}
-          searchable={false}
-        />
-      </Block>
-      <Block title={k('levels.title')} hint={k('levels.hint')}>
-        <DataTable
-          data={levelRows}
-          columns={countColumns(k('columns.level'))}
-          getRowId={(row) => row.id}
-          searchable={false}
-          sortable={false}
-        />
-      </Block>
+      <Accordion
+        type="multiple"
+        defaultValue={['comments', 'unmatched']}
+        items={[
+          group(
+            'comments',
+            k('comments.title'),
+            <DataTable
+              data={commentRows}
+              columns={commentColumns}
+              getRowId={(row) => row.id}
+              searchable={false}
+              onRowClick={openConversation}
+              onRowOpen={openConversation}
+              openLabel={openConversation ? t('chatbotAdmin.conversations.open') : undefined}
+              emptyState={k('comments.empty')}
+            />,
+            k('comments.hint')
+          ),
+          group(
+            'unmatched',
+            k('unmatched.title'),
+            <DataTable
+              data={unmatchedRows}
+              columns={unmatchedColumns}
+              getRowId={(row) => row.id}
+              searchable={false}
+              emptyState={k('unmatched.empty')}
+            />,
+            unmatchedRows.length > 0
+              ? k('unmatched.hint', { count: unmatchedRows.length })
+              : undefined
+          ),
+          ...(
+            [
+              ['audience', conv.by.audience],
+              ['device', conv.by.device],
+              ['entry', conv.by.entry],
+              ['version', conv.by.version],
+            ] as const
+          ).map(([dimension, rows]) =>
+            group(
+              dimension,
+              k(`by.${dimension}`),
+              <DataTable
+                data={breakdownRows(dimension, rows)}
+                columns={breakdownColumns(k(`by.${dimension}Column`))}
+                getRowId={(row) => row.id}
+              searchable={false}
+              />
+            )
+          ),
+          group(
+            'nodes',
+            k('nodes.title'),
+            <DataTable
+              data={nodeRows}
+              columns={stepColumns}
+              getRowId={(row) => row.id}
+              searchable={false}
+            />
+          ),
+          group(
+            'levels',
+            k('levels.title'),
+            <DataTable
+              data={levelRows}
+              columns={countColumns(k('columns.level'))}
+              getRowId={(row) => row.id}
+              searchable={false}
+            />,
+            k('levels.hint')
+          ),
+        ]}
+      />
     </Stack>
   );
 }
 
 /**
- * Statistics of the app's bot (`appConfig.ai.chatbot`), for an admin page
- * (`ChatbotStatsTemplate` of `@donotdev/templates` renders it). Reads every turn of the period through the CRUD
+ * Statistics of the app's bot (`appConfig.ai.chatbot`), for its admin page
+ * (`ChatbotAdminTemplate` of `@donotdev/templates` renders it). Reads every turn of the period through the CRUD
  * layer (fails loud past `CHAT_ADMIN_MAX_TURNS`); conversations are computed from them. Without
  * the config entry it says so.
  *
- * @param props - Summary options (default from the published tree and the contract)
+ * @param props - Period, summary options (default from the published tree and the contract),
+ * conversation opener
  */
 export function ChatStats(props: ChatStatsProps) {
   const config = useChatbotAdminConfig();
@@ -472,11 +433,11 @@ export function ChatStats(props: ChatStatsProps) {
 function ChatStatsBody({
   bot,
   handoffActions,
+  days,
   summary: given,
-  conversationHref,
+  onOpenConversation,
 }: ChatStatsProps & { bot: string; handoffActions: string[] }) {
   const { t } = useTranslation('ai');
-  const [days, setDays] = useState<ChatAdminPeriodDays>(30);
   const published = useQuery({
     queryKey: ['ai', 'chatbot', 'published', bot],
     queryFn: () => loadPublishedChatDocument(bot),
@@ -498,10 +459,7 @@ function ChatStatsBody({
 
   return (
     <Stack gap="large">
-      <Stack gap="tight">
-        <Text variant="muted">{t('chatbotAdmin.stats.hint')}</Text>
-        <ChatPeriodPicker days={days} onChange={setDays} />
-      </Stack>
+      <Text variant="muted">{t('chatbotAdmin.stats.hint')}</Text>
       {failure ? (
         <Alert
           variant="error"
@@ -529,8 +487,7 @@ function ChatStatsBody({
           conv={conv}
           turns={turns.data}
           options={options}
-          days={days}
-          conversationHref={conversationHref}
+          onOpenConversation={onOpenConversation}
         />
       )}
     </Stack>

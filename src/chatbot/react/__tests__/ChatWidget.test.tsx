@@ -5,6 +5,14 @@ import type { ChatTenant, ChatTurnContext, ChatTurnRecord } from '@donotdev/core
 import { useOverlayStore } from '@donotdev/core';
 
 import { ChatWidget } from '../ChatWidget';
+import { setChatbotLauncher, useChatbotStore } from '../../useChatbot';
+
+// These tests drive the conversation, not its pace: no typing time (the pace has its own tests
+// in helpers.test.ts).
+vi.mock('../helpers', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../helpers')>()),
+  getPaceDelay: () => 0,
+}));
 
 // Widget smoke tests (real component, happy-dom). Labels render as their i18n keys here.
 const tenant: ChatTenant = {
@@ -375,7 +383,7 @@ describe('ChatWidget', () => {
         expect(mic).not.toBeNull();
         // One round button, never a disabled send beside a bare mic.
         expect(document.querySelector('button[aria-label="chatbot.send"]')).toBeNull();
-        expect(mic?.getAttribute('data-variant')).toBe('primary');
+        expect(mic?.getAttribute('data-variant')).toBe('accent');
         // No scrollbar in the empty field; the pill draws the surface (bare field).
         expect(field!.style.overflowY).toBe('hidden');
         expect(field!.hasAttribute('data-bare')).toBe(true);
@@ -386,7 +394,7 @@ describe('ChatWidget', () => {
           fireEvent.input(field!);
         });
         expect(document.querySelector('button[aria-label="chatbot.dictation.start"]')).toBeNull();
-        expect(document.querySelector('button[aria-label="chatbot.send"]')?.getAttribute('data-variant')).toBe('primary');
+        expect(document.querySelector('button[aria-label="chatbot.send"]')?.getAttribute('data-variant')).toBe('accent');
       }
       act(() => closeOverlays());
       view.unmount();
@@ -921,4 +929,28 @@ describe('ChatWidget', () => {
     expect(document.querySelector('[role=tooltip]')).toBeNull();
     view.unmount();
   }, 10000);
+});
+
+describe('ChatWidget with a launcher mounted elsewhere (launcher={false})', () => {
+  it('renders no launcher; hands busy and the teaser to the store, and clears them on unmount', async () => {
+    const view = render(
+      <ChatWidget
+        tenant={tenant}
+        facts={{ signedIn: false }}
+        title={{ key: 't' }}
+        launcher={false}
+        busy
+        teaser={{ text: { key: 'teaser' }, delayMs: 0, start: 'form' }}
+      />
+    );
+    await settle(50);
+    expect(document.querySelector('[data-chatbot-launcher]')).toBeNull();
+    const state = useChatbotStore.getState();
+    expect(state.busy).toBe(true);
+    expect(state.teaser?.text).toBe('teaser');
+    view.unmount();
+    expect(useChatbotStore.getState().busy).toBe(false);
+    expect(useChatbotStore.getState().teaser).toBeNull();
+    setChatbotLauncher({ busy: false, teaser: null });
+  });
 });

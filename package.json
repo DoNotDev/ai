@@ -1,6 +1,6 @@
 {
   "name": "@donotdev/ai",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "private": false,
   "type": "module",
   "license": "MIT",
@@ -61,9 +61,9 @@
   "peerDependencies": {
     "@ai-sdk/react": "^4.0.174",
     "@donotdev/auth": "^0.3.9",
-    "@donotdev/components": "^0.3.12",
-    "@donotdev/core": "^0.3.11",
-    "@donotdev/crud": "^0.3.10",
+    "@donotdev/components": "^0.3.13",
+    "@donotdev/core": "^0.3.14",
+    "@donotdev/crud": "^0.3.11",
     "@xyflow/react": "^13.0.3",
     "ai": "^7.0.170",
     "lucide-react": "^0.575.0",

@@ -25,6 +25,7 @@ import {
 } from '@donotdev/core';
 import type {
   ChatbotAPI,
+  ChatEntry,
   ChatFormOutput,
   ChatText,
   ChatVisibleChoice,
@@ -38,6 +39,16 @@ import type { ChatEngine, ChatEngineState } from './types';
 
 /** What the bot runtime (`ChatBot`) reports: not mounted, loading, or unable to run. */
 export type ChatbotRuntimeState = 'none' | 'loading' | 'failed';
+
+/** The teaser bubble the running widget hands to the launcher, which draws it above itself. */
+export interface ChatLauncherTeaser {
+  /** Translated bubble text. */
+  text: string;
+  /** The visitor clicked the bubble: open the panel (on the teaser's topic). */
+  onOpen: () => void;
+  /** The visitor dismissed the bubble. */
+  onDismiss: () => void;
+}
 
 /** State of the bot's store. */
 export interface ChatbotStoreState {
@@ -54,6 +65,14 @@ export interface ChatbotStoreState {
   translate: ((text: ChatText) => string) | null;
   /** ISO instant the window was last closed (null while open or before a first open). */
   closedAt: string | null;
+  /** The visitor's tree is loading (role, tier or language changed): the launcher is busy. */
+  busy: boolean;
+  /** The teaser bubble to show above the launcher, or null. */
+  teaser: ChatLauncherTeaser | null;
+  /** How the panel was first opened (set by the launcher before the runtime loads), or null. */
+  entry: ChatEntry | null;
+  /** The chat panel is on screen: the launcher's placeholder panel gives way to it. */
+  panelMounted: boolean;
 }
 
 /**
@@ -69,6 +88,10 @@ export const useChatbotStore = createDoNotDevStore<ChatbotStoreState>({
     conversation: null,
     translate: null,
     closedAt: null,
+    busy: false,
+    teaser: null,
+    entry: null,
+    panelMounted: false,
   }),
 });
 
@@ -94,6 +117,20 @@ export function chatbotStatusOf(state: ChatbotStoreState): FeatureStatus {
  */
 export function setChatbotRuntime(runtime: ChatbotRuntimeState): void {
   useChatbotStore.setState({ runtime });
+}
+
+/**
+ * What the running widget tells the launcher (`busy`, `teaser`, `panelMounted`) and what the
+ * launcher tells the widget (`entry`). The launcher is mounted before the widget's code loads.
+ *
+ * @param launcher - The keys to set
+ */
+export function setChatbotLauncher(
+  launcher: Partial<
+    Pick<ChatbotStoreState, 'busy' | 'teaser' | 'entry' | 'panelMounted'>
+  >
+): void {
+  useChatbotStore.setState(launcher);
 }
 
 /**

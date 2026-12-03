@@ -121,8 +121,15 @@ function moveItem<T>(
   return copy;
 }
 
-/** A text key no language and no tree text uses yet: `base`, else `base-2`, `base-3`… */
-function freeTextKey(document: ChatTreeDocument, base: string): string {
+/**
+ * A text key no language and no tree text uses yet: `base`, else `base-2`, `base-3`… (also used by
+ * the workshop edits, `workshop.ts`).
+ *
+ * @param document - Draft
+ * @param base - Wanted key
+ * @returns Free key
+ */
+export function freeTextKey(document: ChatTreeDocument, base: string): string {
   const used = new Set(
     getTreeTextUses(document.tree).map((use) => use.text.key)
   );

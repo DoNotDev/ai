@@ -72,9 +72,11 @@ export interface ChatShell {
   useTranslation(namespace?: string | string[]): ChatShellTranslation;
 }
 
+// In place, not portalled: the launcher is in the server HTML (`ChatBotMount` renders it at the
+// root of the page, outside any scrolling or `contain: layout` ancestor).
 function FloatingDock({ style, children }: ChatShellDockProps) {
   return (
-    <Floating placement="bottom-end" style={style}>
+    <Floating placement="bottom-end" inPlace style={style}>
       {children}
     </Floating>
   );

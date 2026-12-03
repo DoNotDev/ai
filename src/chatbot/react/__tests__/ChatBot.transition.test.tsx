@@ -46,8 +46,10 @@ vi.mock('@donotdev/crud', () => ({
   },
 }));
 
-import { registerChatbotHost } from '../../host';
-import { ChatBot } from '../ChatBot';
+import { registerChatbotHost, registerChatbotLauncher } from '../../host';
+// The bot's chunk, loaded by the mount on intent: imported first so its first load is not timed.
+import '../ChatBot';
+import { ChatBotMount } from '../../ChatBotMount';
 
 function releaseOf(role: string, tier: string): ChatRelease {
   return {
@@ -84,13 +86,13 @@ const settle = () =>
   });
 
 beforeEach(() => {
+  registerChatbotLauncher({ label: { key: 'l' }, avatar: () => null, preloadAfterMs: 0 });
   mem.held = null;
   mem.calls = [];
   vi.spyOn(console, 'error').mockImplementation(() => {});
   registerChatbotHost(() => ({
     ready: true,
-    widget: { launcherLabel: { key: 'l' }, avatar: () => null },
-  }));
+    }));
 });
 
 afterEach(() => {
@@ -102,12 +104,14 @@ describe('a visitor change keeps the launcher in place', () => {
   it('first load: nothing; then the launcher; a sign-in keeps it, busy, until the new tree is read', async () => {
     mem.auth = session(false, 'guest', 'free');
     mem.held = 'guest/free';
-    const view = render(withBot(<ChatBot />));
+    const view = render(withBot(<ChatBotMount />));
     await settle();
-    expect(launcher()).toBeNull();
+    // The launcher is in the page before the bot's release is read: at rest, not busy.
+    expect(launcher()).not.toBeNull();
+    expect(launcher()?.getAttribute('aria-busy')).toBeNull();
 
     mem.held = null;
-    view.rerender(withBot(<ChatBot />));
+    view.rerender(withBot(<ChatBotMount />));
     await settle();
     expect(launcher()).not.toBeNull();
     expect(launcher()?.disabled).toBe(false);
@@ -115,7 +119,7 @@ describe('a visitor change keeps the launcher in place', () => {
 
     mem.auth = session(true, 'user', 'pro');
     mem.held = 'user/pro';
-    view.rerender(withBot(<ChatBot />));
+    view.rerender(withBot(<ChatBotMount />));
     await settle();
     expect(launcher()).not.toBeNull();
     expect(launcher()?.disabled).toBe(true);
@@ -123,7 +127,7 @@ describe('a visitor change keeps the launcher in place', () => {
     expect(document.body.textContent).toContain('chatbot.busy');
 
     mem.held = null;
-    view.rerender(withBot(<ChatBot />));
+    view.rerender(withBot(<ChatBotMount />));
     await settle();
     expect(launcher()?.disabled).toBe(false);
     expect(launcher()?.getAttribute('aria-busy')).toBeNull();
@@ -132,14 +136,14 @@ describe('a visitor change keeps the launcher in place', () => {
 
   it('the previous audience is never read again once the visitor changed', async () => {
     mem.auth = session(false, 'guest', 'free');
-    const view = render(withBot(<ChatBot />));
+    const view = render(withBot(<ChatBotMount />));
     await settle();
     // Read once, then disabled: a cache reset could not refetch it.
     expect(mem.calls.at(-1)).toEqual({ audience: 'guest/free', enabled: false });
 
     mem.auth = session(true, 'user', 'pro');
     const before = mem.calls.length;
-    view.rerender(withBot(<ChatBot />));
+    view.rerender(withBot(<ChatBotMount />));
     await settle();
     const after = mem.calls.slice(before);
     expect(after.some((call) => call.audience === 'guest/free' && call.enabled)).toBe(false);

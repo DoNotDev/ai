@@ -25,6 +25,8 @@ const mem = vi.hoisted(() => ({
   items: [] as unknown[],
   error: null as Error | null,
   queries: [] as unknown[],
+  /** A disabled query returns no row and is not loading (its CRUD key moved with the session). */
+  emptyWhenDisabled: false,
   append: vi.fn(async (_batch: readonly unknown[]) => {}),
   handleError: vi.fn(),
 }));
@@ -34,6 +36,9 @@ vi.mock('@donotdev/auth', () => ({ useAuth: undefined }));
 vi.mock('@donotdev/crud', () => ({
   useCrudList: (_entity: unknown, options: { queryOptions: unknown; enabled?: boolean }) => {
     mem.queries.push(options.queryOptions);
+    if (mem.emptyWhenDisabled && options.enabled === false) {
+      return { items: [], loading: false, error: null };
+    }
     return { items: mem.items, loading: false, error: mem.error };
   },
   getCrudService: () => {
@@ -49,9 +54,11 @@ vi.mock('@donotdev/core', async (original) => ({
   handleError: mem.handleError,
 }));
 
-import { registerChatbotHost } from '../../host';
+import { registerChatbotHost, registerChatbotLauncher } from '../../host';
 import { useChatbot, useChatbotStore } from '../../useChatbot';
-import { ChatBot } from '../ChatBot';
+// The bot's chunk, loaded by the mount on intent: imported first so its first load is not timed.
+import '../ChatBot';
+import { ChatBotMount } from '../../ChatBotMount';
 
 const release: ChatRelease = {
   tenantId: 'probe',
@@ -90,7 +97,6 @@ const implementingHost = () => ({
   ready: true,
   facts: { proStatus: 'none' },
   actions: { openCart: () => {} },
-  widget: { launcherLabel: { key: 'l' }, avatar: () => null },
 });
 
 function withBot(children: ReactNode, chatbot?: AIChatbotConfig) {
@@ -116,9 +122,12 @@ const settle = (ms = 50) =>
   });
 
 beforeEach(() => {
+  // The launcher is in the page; the bot's chunk loads at once here (no tap in these tests).
+  registerChatbotLauncher({ label: { key: 'l' }, avatar: () => null, preloadAfterMs: 0 });
   mem.items = [row];
   mem.error = null;
   mem.queries = [];
+  mem.emptyWhenDisabled = false;
   mem.append.mockClear();
   mem.handleError.mockClear();
 });
@@ -136,7 +145,7 @@ describe('ChatBot (the app bot from its config)', () => {
     const view = render(
       withBot(
         <>
-          <ChatBot />
+          <ChatBotMount />
           <Probe name="status" seen={status} />
         </>
       )
@@ -145,7 +154,7 @@ describe('ChatBot (the app bot from its config)', () => {
     expect(document.querySelector(LAUNCHER)).toBeNull();
     expect(mem.queries).toEqual([]);
     expect(status.value).toBe('degraded');
-    view.rerender(withBot(<ChatBot />, { bot: 'probe', ui: 'none' }));
+    view.rerender(withBot(<ChatBotMount />, { bot: 'probe', ui: 'none' }));
     await settle();
     expect(document.querySelector(LAUNCHER)).toBeNull();
     expect(mem.queries).toEqual([]);
@@ -158,7 +167,7 @@ describe('ChatBot (the app bot from its config)', () => {
     const view = render(
       withBot(
         <>
-          <ChatBot />
+          <ChatBotMount />
           <Probe name="status" seen={status} />
         </>,
         { bot: 'probe', contract: release.contract }
@@ -181,13 +190,34 @@ describe('ChatBot (the app bot from its config)', () => {
     view.unmount();
   });
 
+  it('keeps the release it read once its query is disabled, even when that query comes back empty (regression 2026-12-03)', async () => {
+    registerChatbotHost(implementingHost);
+    mem.emptyWhenDisabled = true;
+    const status: { value?: ChatbotAPI['status'] } = {};
+    const view = render(
+      withBot(
+        <>
+          <ChatBotMount />
+          <Probe name="status" seen={status} />
+        </>,
+        { bot: 'probe', contract: release.contract }
+      )
+    );
+    await settle();
+    await settle();
+    expect(document.querySelector(LAUNCHER)).not.toBeNull();
+    expect(status.value).toBe('ready');
+    expect(mem.handleError).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
   it('a host missing a contract name (or none registered): no bot, the cause logged once, status error', async () => {
     registerChatbotHost(() => ({ ready: true }));
     const status: { value?: ChatbotAPI['status'] } = {};
     const view = render(
       withBot(
         <>
-          <ChatBot />
+          <ChatBotMount />
           <Probe name="status" seen={status} />
         </>,
         { bot: 'probe' }
@@ -197,7 +227,7 @@ describe('ChatBot (the app bot from its config)', () => {
     view.rerender(
       withBot(
         <>
-          <ChatBot />
+          <ChatBotMount />
           <Probe name="status" seen={status} />
         </>,
         { bot: 'probe' }
@@ -213,11 +243,12 @@ describe('ChatBot (the app bot from its config)', () => {
     view.unmount();
   });
 
-  it('waits while the host is not ready (nothing shown, nothing logged)', async () => {
+  it('waits while the host is not ready (the launcher at rest, the bot not running, nothing logged)', async () => {
     registerChatbotHost(() => ({ ...implementingHost(), ready: false }));
-    const view = render(withBot(<ChatBot />, { bot: 'probe' }));
+    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
     await settle();
-    expect(document.querySelector(LAUNCHER)).toBeNull();
+    expect(document.querySelector(LAUNCHER)).not.toBeNull();
+    expect(useChatbotStore.getState().engine).toBeNull();
     expect(mem.handleError).not.toHaveBeenCalled();
     view.unmount();
   });
@@ -225,7 +256,7 @@ describe('ChatBot (the app bot from its config)', () => {
   it('no release, or a failed read: no bot, the real cause logged once', async () => {
     registerChatbotHost(implementingHost);
     mem.items = [];
-    const view = render(withBot(<ChatBot />, { bot: 'probe' }));
+    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
     await settle();
     expect(document.querySelector(LAUNCHER)).toBeNull();
     expect(String(mem.handleError.mock.calls[0]?.[0])).toMatch(/no published release/);
@@ -236,9 +267,9 @@ describe('ChatBot (the app bot from its config)', () => {
     mem.error = new DoNotDevError('Request failed.', ERROR_CODES.PERMISSION_DENIED, {
       details: { originalMessage: 'permission denied for table chatbot_releases' },
     });
-    const failed = render(withBot(<ChatBot />, { bot: 'probe' }));
+    const failed = render(withBot(<ChatBotMount />, { bot: 'probe' }));
     await settle();
-    failed.rerender(withBot(<ChatBot />, { bot: 'probe' }));
+    failed.rerender(withBot(<ChatBotMount />, { bot: 'probe' }));
     await settle();
     expect(mem.handleError).toHaveBeenCalledTimes(1);
     const logged = mem.handleError.mock.calls[0]?.[0] as DoNotDevError;
@@ -252,9 +283,9 @@ describe('ChatBot (the app bot from its config)', () => {
   it('saves the turns through the CRUD writes, with version, role, tier, page, language, entry and device', async () => {
     registerChatbotHost(() => ({
       ...implementingHost(),
-      widget: { ...implementingHost().widget, defaultOpen: true },
+      widget: { defaultOpen: true },
     }));
-    const view = render(withBot(<ChatBot />, { bot: 'probe' }));
+    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
     await settle(300);
     act(() => {
       window.dispatchEvent(new Event('pagehide'));
@@ -278,14 +309,14 @@ describe('ChatBot (the app bot from its config)', () => {
   it('a failed turn save is logged once per attempt with its code and the database message, never toasted', async () => {
     registerChatbotHost(() => ({
       ...implementingHost(),
-      widget: { ...implementingHost().widget, defaultOpen: true },
+      widget: { defaultOpen: true },
     }));
     mem.append.mockRejectedValue(
       new DoNotDevError('Request failed.', ERROR_CODES.PERMISSION_DENIED, {
         details: { originalMessage: 'new row violates row-level security policy for table "chatbot_turns"' },
       })
     );
-    const view = render(withBot(<ChatBot />, { bot: 'probe' }));
+    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
     await settle(300);
     act(() => {
       window.dispatchEvent(new Event('pagehide'));
@@ -311,7 +342,7 @@ describe('ChatBot (the app bot from its config)', () => {
     const view = render(
       withBot(
         <>
-          <ChatBot />
+          <ChatBotMount />
           <Probe name="isAvailable" seen={available} />
           <Probe name="choices" seen={choices} />
           <Probe name="start" seen={start} />

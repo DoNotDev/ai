@@ -8,10 +8,11 @@
  * and close as small icon buttons with tight gaps, hover titles only, no tooltip), the transcript
  * on a plain wallpaper (`--chat-wallpaper`; header and typing bar share one surface,
  * `--chat-bar`, no dividers) anchored to the bottom, with day pills, grouped bubbles, time and
- * ticks, typing dots while the bot works, a "new conversation" button under the last message once the conversation is over (no restart icon) and a round scroll-to-bottom button when scrolled up.
+ * ticks, typing dots while the bot works and before each bot message (typed at a human pace,
+ * 1-3 s by its length: `usePacedState`, owner decision 2026-12-02), a "new conversation" button under the last message once the conversation is over (no restart icon) and a round scroll-to-bottom button when scrolled up.
  * It opens on the latest message and keeps it in view while content grows (images loading, the
  * typing field growing) unless the visitor scrolled up. The typing bar is always there
- * (WhatsApp): a pill field and one round brand button (mic when empty and dictation exists, send
+ * (WhatsApp): a pill field and one round brand button in `--accent` (mic when empty and dictation exists, send
  * with text, stop while dictating with the words shown live), an attach icon in the pill when the
  * live form asks for a picture; when typing is not open, the field is disabled with a short
  * placeholder ("Choose an answer above", or "Conversation ended").
@@ -32,7 +33,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import type { ReactNode, UIEvent } from 'react';
+import type { UIEvent } from 'react';
 import {
   ArrowDown,
   Download,
@@ -60,6 +61,7 @@ import {
 import type { ChatTenant, ChatText } from '@donotdev/core';
 
 import type { ChatEngine, ChatEngineState, ChatMessage } from '../types';
+import { setChatbotLauncher } from '../useChatbot';
 import { ChatPanelProvider } from './ChatChoices';
 import { ChatMessageView, ChatTypingBubble } from './ChatMessageView';
 import type { ChatFollowUpReplies } from './ChatMessageView';
@@ -78,9 +80,21 @@ import {
   transcriptFileName,
 } from './helpers';
 import type { ChatAnnouncement } from './helpers';
+import {
+  EDGE,
+  PANEL_CLASS,
+  avatarSmallStyle,
+  headerButtonStyle,
+  headerCompactStyle,
+  headerStyle,
+  logFrameStyle,
+  panelCompactStyle,
+  panelDesktopStyle,
+} from './panelFrame';
 import { useChatShell } from './shell';
-import type { ChatCardRenderer, ChatImageUploader } from './types';
+import type { ChatAvatar, ChatCardRenderer, ChatImageUploader } from './types';
 import { useMediaMatch } from './useMediaMatch';
+import { usePacedState } from './usePacedState';
 import { useDictation } from './useSpeech';
 
 /** Scrolled this close (px) to the bottom counts as at the bottom. */
@@ -90,68 +104,6 @@ const AT_BOTTOM_SLOP = 48;
 const isAtBottom = (log: HTMLElement) =>
   log.scrollHeight - log.scrollTop - log.clientHeight < AT_BOTTOM_SLOP;
 
-/**
- * Class on the panel, for the app theme: the panel is a framework floating surface
- * (`.dndev-floating`: `--popover`, `--line-2` border, `--radius-floating`, `--shadow-md`), and an
- * app gives its chat window its own look by setting those same tokens on this class in its theme;
- * the transcript's wallpaper, the header and typing bar, the visitor's bubbles and the reply
- * buttons' text are `--chat-wallpaper`, `--chat-bar`, `--chat-bubble-in`, `--chat-bubble-out` and `--chat-reply`.
- */
-const PANEL_CLASS = 'dndev-floating dndev-chatbot-panel';
-
-/** Layout only: the look (border, radius, shadow) is the floating surface's. */
-const panelBase = {
-  position: 'fixed',
-  zIndex: 'var(--z-modal)',
-  padding: 0,
-  // clip, not hidden: a clipped box cannot be scrolled (no layout jump on scrollIntoView).
-  overflow: 'clip',
-  display: 'flex',
-  flexDirection: 'column',
-  background: 'var(--popover)',
-  // Focus lands on the panel itself when nothing in it should take it: no ring around the window.
-  outline: 'none',
-} as const;
-
-/**
- * Desktop panel: docked flush to the viewport's end and bottom edges (against the scrollbar),
- * never floating with a gap. Owner decision 2026-11-30: a strip of page left visible under or
- * beside the panel reads as part of the chat (a product name under the typing field looked like
- * a chat item). Only the top-start corner stays rounded; the edges on the viewport side have no
- * corner and no border.
- */
-const panelDesktopStyle = {
-  ...panelBase,
-  insetInlineEnd: 0,
-  insetBlockEnd: 0,
-  width: 'min(var(--panel-width-lg), calc(100vw - var(--gap-md)))',
-  height: 'min(calc(1.75 * var(--panel-width-lg)), calc(100dvh - var(--gap-md)))',
-  borderStartEndRadius: 'var(--radius-none)',
-  borderEndStartRadius: 'var(--radius-none)',
-  borderEndEndRadius: 'var(--radius-none)',
-  borderInlineEnd: 'none',
-  borderBlockEnd: 'none',
-} as const;
-
-/**
- * Phone panel: full screen, modal (no corner, no shadow, no border: nothing around it). With the
- * on-screen keyboard open, the visual viewport is shorter than the layout viewport (iOS keeps
- * fixed elements behind the keyboard): the window writes `--chat-vv-top` / `--chat-vv-height`
- * from `window.visualViewport` so the panel always fills what is visible and the typing field
- * stays above the keyboard. Safe-area insets keep the header and the typing field clear of the
- * notch and the home indicator.
- */
-const panelCompactStyle = {
-  ...panelBase,
-  insetInline: 0,
-  insetBlockStart: 'var(--chat-vv-top, 0px)',
-  height: 'var(--chat-vv-height, 100dvh)',
-  border: 'none',
-  borderRadius: 'var(--radius-none)',
-  boxShadow: 'var(--shadow-none)',
-  paddingBlockEnd: 'env(safe-area-inset-bottom)',
-} as const;
-
 /** Phone backdrop: carries the modal scroll lock (Radix), hidden under the full-screen panel. */
 const overlayCompactStyle = {
   position: 'fixed',
@@ -160,32 +112,6 @@ const overlayCompactStyle = {
   background: 'var(--background)',
 } as const;
 
-/** Inline padding shared by the transcript and the typing bar: their start edges line up. */
-const EDGE = 'var(--gap-md)';
-
-/**
- * Header: the chat bar surface (same as the typing bar), no divider. Its end padding is `EDGE`
- * minus the icon buttons' own inset, so the close glyph sits as far from the end edge as the
- * avatar from the start edge.
- */
-const headerStyle = {
-  display: 'flex',
-  alignItems: 'center',
-  gap: 'var(--gap-sm)',
-  paddingBlock: 'calc(var(--gap-sm) / 2)',
-  paddingInlineStart: EDGE,
-  paddingInlineEnd: `calc(${EDGE} - (0.75 * var(--touch-target) - var(--icon-md)) / 2)`,
-  flex: '0 0 auto',
-  background: 'var(--chat-bar)',
-} as const;
-
-const headerCompactStyle = {
-  ...headerStyle,
-  paddingBlockStart: 'calc(var(--gap-sm) / 2 + env(safe-area-inset-top))',
-} as const;
-
-const avatarSmallStyle = { flex: '0 0 auto', display: 'flex' } as const;
-
 const titleBlockStyle = { flex: '1 1 auto', minWidth: 0 } as const;
 
 /** Status line: one step under the title (WhatsApp: name 16px, status 13px). */
@@ -193,26 +119,6 @@ const statusStyle = { fontSize: 'var(--font-size-xs)' } as const;
 
 /** Header actions: three small icon buttons, no gap (each still a 36px target: WCAG 2.2 SC 2.5.8). */
 const headerActionsStyle = { display: 'flex', flex: '0 0 auto' } as const;
-
-const headerButtonStyle = {
-  width: 'calc(0.75 * var(--touch-target))',
-  height: 'calc(0.75 * var(--touch-target))',
-  minHeight: 0,
-  padding: 0,
-  flex: '0 0 auto',
-  justifyContent: 'center',
-  borderRadius: 'var(--radius-full)',
-} as const;
-
-/** The transcript and its scroll-to-bottom button. */
-const logFrameStyle = {
-  position: 'relative',
-  flex: '1 1 auto',
-  minHeight: 0,
-  display: 'flex',
-  flexDirection: 'column',
-  background: 'var(--chat-wallpaper)',
-} as const;
 
 const logStyle = {
   flex: '1 1 auto',
@@ -302,7 +208,7 @@ const noticeStyle = {
   background: 'var(--chat-bar)',
 } as const;
 
-/** The one round brand button outside the pill (mic, send, stop), always filled. */
+/** The one round brand button outside the pill (mic, send, stop), always filled in `--accent`. */
 const roundButtonStyle = {
   width: 'var(--touch-target)',
   height: 'var(--touch-target)',
@@ -421,11 +327,7 @@ export interface ChatWindowProps {
   /** Reports a widget failure (speech, upload). */
   report: (error: Error) => void;
   title: ChatText;
-  avatar: (state: {
-    speaking: boolean;
-    open: boolean;
-    placement: 'launcher' | 'header';
-  }) => ReactNode;
+  avatar: ChatAvatar;
   cards?: Readonly<Record<string, ChatCardRenderer>>;
   uploadImage?: ChatImageUploader;
   dictation: boolean;
@@ -447,7 +349,7 @@ export interface ChatWindowProps {
  */
 export function ChatWindow({
   engine,
-  state,
+  state: engineState,
   tt,
   tenant,
   open,
@@ -465,6 +367,8 @@ export function ChatWindow({
   busy,
 }: ChatWindowProps) {
   const { t, language } = useChatShell().useTranslation('ai');
+  // The transcript as the visitor sees it: each new bot message after its typing dots.
+  const state = usePacedState(engineState, tt);
   const [announcement, setAnnouncement] = useState('');
   const [filled, setFilled] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
@@ -474,6 +378,12 @@ export function ChatWindow({
   const logRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const announced = useRef<string | null>(null);
+  // Tells the launcher its placeholder panel can leave: this window is on screen.
+  useEffect(() => {
+    if (!open) return;
+    setChatbotLauncher({ panelMounted: true });
+    return () => setChatbotLauncher({ panelMounted: false });
+  }, [open]);
   /** Pinned to the bottom: the log follows new and growing content until the visitor scrolls up. */
   const atBottomRef = useRef(true);
   /** The log's scroll position at its last scroll event: tells a scroll up from one down. */
@@ -807,7 +717,7 @@ export function ChatWindow({
           <ChatPanelProvider value={panel}>
             <header style={compact ? headerCompactStyle : headerStyle}>
               <span style={avatarSmallStyle} aria-hidden="true">
-                {avatar({ speaking, open, placement: 'header' })}
+                {avatar({ speaking, open, placement: 'header', t })}
               </span>
               <div style={titleBlockStyle}>
                 <SheetTitlePrimitive asChild>
@@ -978,7 +888,7 @@ export function ChatWindow({
                 }
                 trailing={
                   <Button
-                    variant="primary"
+                    variant="accent"
                     display="full"
                     icon={listening ? Square : micShown ? Mic : SendHorizontal}
                     style={roundButtonStyle}

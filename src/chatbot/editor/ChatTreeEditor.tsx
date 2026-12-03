@@ -9,10 +9,13 @@
  * edit panel (texts per language with the placeholder guard, buttons, links, settings, steps,
  * start points). The bot and its host contract are `appConfig.ai.chatbot`. Edits go to a draft in
  * the editor store; "Save draft" and "Publish" are CRUD writes on the bot's entities (admins);
- * Publish stays disabled while the draft has problems. Client only: renders nothing on the server
- * (no hydration mismatch, no canvas on the server).
+ * Publish stays disabled while the draft has problems. The document comes from a source: the bot's
+ * CRUD rows by default, or the host's (`source`). Workshop mode (prop `workshop`, off by default):
+ * one bar (legend, language, state, save, publish) and the live mind map of `ChatTreeWorkshop`
+ * instead of the toolbar, canvas and panel. Client only:
+ * renders nothing on the server (no hydration mismatch, no canvas on the server).
  *
- * @version 0.2.0
+ * @version 0.3.0
  * @since 0.3.3
  * @author AMBROISE PARK Consulting
  */
@@ -50,10 +53,18 @@ import type { ChatEditorTranslate } from './conditions';
 import { ChatNodePanel } from './ChatNodePanel';
 import { ChatTreeCanvas } from './ChatTreeCanvas';
 import { ChatTreePanel } from './ChatTreePanel';
+import { ChatTreeWorkshop } from './ChatTreeWorkshop';
 import type { ChatEditorContext } from './context';
 import { translateChatIssue } from './helpers';
 import type { ChatQuotedTextReader } from './helpers';
 import { useChatTreeEditorStore } from './store';
+import type { ChatTreeDocumentSource } from './store';
+
+/** Workshop mode of {@link ChatTreeEditor} (see `ChatTreeWorkshop`). */
+export interface ChatTreeWorkshopOptions {
+  /** Business the bot works for: the root card's greeting names it. */
+  business: string;
+}
 
 /** Props of {@link ChatTreeEditor}: only what the app config cannot say. */
 export interface ChatTreeEditorProps {
@@ -63,6 +74,19 @@ export interface ChatTreeEditorProps {
   onChange?: (draft: ChatTreeDocument) => void;
   /** Called with the stored version after a successful publish. */
   onPublish?: (published: ChatTreeDocument) => void;
+  /**
+   * Workshop mode: the tree typed live with a client as a mind map (header legend with the kind
+   * hotkeys, one root card greeting for `business`, Enter / Tab to add cards). Absent: the
+   * regular canvas and side panel (default).
+   */
+  workshop?: ChatTreeWorkshopOptions;
+  /**
+   * Where the tree is loaded, saved ("Save draft") and published ("Publish"). Default: the app
+   * bot's CRUD storage (`appConfig.ai.chatbot`, `chatbotDocumentSource`). A host keeping its trees
+   * elsewhere (one per client) passes its own. Keep the object stable (a new one reloads the
+   * editor).
+   */
+  source?: ChatTreeDocumentSource;
 }
 
 /** What the editor body needs from the config. */
@@ -106,6 +130,8 @@ function ChatTreeEditorBody({
   languages,
   onChange,
   onPublish,
+  workshop,
+  source,
 }: ChatTreeEditorBodyProps) {
   const { t: rawT, i18n, language: uiLanguage } = useTranslation('ai');
   const t: ChatEditorTranslate = (key, options) => rawT(key, options);
@@ -122,8 +148,8 @@ function ChatTreeEditorBody({
     : (languages[0] ?? '');
 
   useEffect(() => {
-    void editor().load(bot);
-  }, [bot]);
+    void editor().load(bot, source);
+  }, [bot, source]);
 
   useEffect(() => {
     if (!onChange) return undefined;
@@ -191,65 +217,76 @@ function ChatTreeEditorBody({
     if (published) onPublish?.(published);
   };
 
+  const versionLabel =
+    base && base.version > 0
+      ? t('chatbotEditor.version', { version: base.version })
+      : t('chatbotEditor.unpublished');
+  const stateLabel =
+    issues.length > 0
+      ? t('chatbotEditor.publishBlocked', { count: issues.length })
+      : dirty
+        ? t('chatbotEditor.unsaved')
+        : t('chatbotEditor.noIssues');
+  const stateVariant = issues.length > 0 ? 'destructive' : 'muted';
+  const saveButton = (
+    <Button
+      variant="outline"
+      intent="save"
+      disabled={!dirty || busy}
+      loading={status === 'saving'}
+      onClick={() => void editor().saveDraft(contract)}
+    >
+      {t('chatbotEditor.save')}
+    </Button>
+  );
+  const publishButton = (
+    <Button
+      variant="primary"
+      intent="publish"
+      disabled={issues.length > 0 || busy}
+      loading={status === 'publishing'}
+      onClick={() => void publish()}
+    >
+      {t('chatbotEditor.publish')}
+    </Button>
+  );
+  const languageOptions = languages.map((code) => ({
+    value: code,
+    label: languageName(code),
+  }));
+
   return (
-    <Stack gap="tight" style={rootStyle}>
-      <Stack direction="row" gap="medium" align="end" wrap="wrap">
-        <Select
-          label={t('chatbotEditor.language')}
-          value={language}
-          onValueChange={(code) => editor().setLanguage(code)}
-          options={languages.map((code) => ({
-            value: code,
-            label: languageName(code),
-          }))}
-        />
-        <Select
-          label={t('chatbotEditor.selectNode')}
-          value={selectedNodeId ?? undefined}
-          placeholder={t('chatbotEditor.chooseTarget')}
-          onValueChange={(nodeId) => editor().select(nodeId)}
-          options={Object.entries(draft.tree.nodes).map(([id, node]) => ({
-            value: id,
-            label: `${id} · ${t(`chatbotEditor.kind.${node.kind}`)}`,
-          }))}
-        />
-        <Stack gap="none">
-          <Text level="small" weight="medium">
-            {base && base.version > 0
-              ? t('chatbotEditor.version', { version: base.version })
-              : t('chatbotEditor.unpublished')}
-          </Text>
-          <Text
-            level="small"
-            variant={issues.length > 0 ? 'destructive' : 'muted'}
-            aria-live="polite"
-          >
-            {issues.length > 0
-              ? t('chatbotEditor.publishBlocked', { count: issues.length })
-              : dirty
-                ? t('chatbotEditor.unsaved')
-                : t('chatbotEditor.noIssues')}
-          </Text>
+    <Stack gap="tight" style={workshop ? undefined : rootStyle}>
+      {!workshop && (
+        <Stack direction="row" gap="medium" align="end" wrap="wrap">
+          <Select
+            label={t('chatbotEditor.language')}
+            value={language}
+            onValueChange={(code) => editor().setLanguage(code)}
+            options={languageOptions}
+          />
+          <Select
+            label={t('chatbotEditor.selectNode')}
+            value={selectedNodeId ?? undefined}
+            placeholder={t('chatbotEditor.chooseTarget')}
+            onValueChange={(nodeId) => editor().select(nodeId)}
+            options={Object.entries(draft.tree.nodes).map(([id, node]) => ({
+              value: id,
+              label: `${id} · ${t(`chatbotEditor.kind.${node.kind}`)}`,
+            }))}
+          />
+          <Stack gap="none">
+            <Text level="small" weight="medium">
+              {versionLabel}
+            </Text>
+            <Text level="small" variant={stateVariant} aria-live="polite">
+              {stateLabel}
+            </Text>
+          </Stack>
+          {saveButton}
+          {publishButton}
         </Stack>
-        <Button
-          variant="outline"
-          intent="save"
-          disabled={!dirty || busy}
-          loading={status === 'saving'}
-          onClick={() => void editor().saveDraft(contract)}
-        >
-          {t('chatbotEditor.save')}
-        </Button>
-        <Button
-          variant="primary"
-          intent="publish"
-          disabled={issues.length > 0 || busy}
-          loading={status === 'publishing'}
-          onClick={() => void publish()}
-        >
-          {t('chatbotEditor.publish')}
-        </Button>
-      </Stack>
+      )}
 
       {error && (
         <Stack direction="row" gap="tight" align="center">
@@ -264,49 +301,108 @@ function ChatTreeEditorBody({
         </Stack>
       )}
 
-      <Stack direction="row" gap="none" style={bodyStyle}>
-        <Stack style={canvasStyle}>
-          <ChatTreeCanvas
-            draft={draft}
-            language={language}
-            selectedNodeId={selectedNodeId}
-            onSelect={(nodeId) => editor().select(nodeId)}
-            issuesByNode={issuesByNode}
-            facts={ctx.facts}
-            t={t}
-            uiLanguage={uiLanguage}
-            readQuoted={readQuoted}
-            rtl={rtl}
-          />
-        </Stack>
-        <Stack
-          as="aside"
-          aria-label={t('chatbotEditor.panel')}
-          style={panelStyle}
-        >
-          {selectedNode && selectedNodeId ? (
+      {workshop ? (
+        <ChatTreeWorkshop
+          draft={draft}
+          language={language}
+          business={workshop.business}
+          ctx={ctx}
+          rtl={rtl}
+          actions={
             <>
+              {languages.length > 1 && (
+                <Stack
+                  role="group"
+                  aria-label={t('chatbotEditor.language')}
+                  width="fit"
+                >
+                  <Select
+                    value={language}
+                    onValueChange={(code) => editor().setLanguage(code)}
+                    options={languageOptions}
+                  />
+                </Stack>
+              )}
+              {/* Neutral states only in front of the client: what is left lives in "To finish". */}
+              <Text level="small" variant="muted" aria-live="polite">
+                {`${versionLabel} · ${
+                  dirty
+                    ? t('chatbotEditor.unsaved')
+                    : t('chatbotEditor.workshop.saved')
+                }`}
+              </Text>
               <Button
-                variant="ghost"
-                intent="cancel"
-                onClick={() => editor().select(null)}
-              >
-                {t('chatbotEditor.closePanel')}
-              </Button>
-              <ChatNodePanel
-                key={selectedNodeId}
-                nodeId={selectedNodeId}
-                node={selectedNode}
-                draft={draft}
-                base={base}
-                ctx={ctx}
+                variant="outline"
+                intent="save"
+                display="compact"
+                aria-label={t('chatbotEditor.save')}
+                tooltip={t('chatbotEditor.save')}
+                disabled={!dirty || busy}
+                loading={status === 'saving'}
+                onClick={() => void editor().saveDraft(contract)}
               />
+              <Button
+                variant="primary"
+                intent="publish"
+                tooltip={
+                  issues.length > 0
+                    ? t('chatbotEditor.publishBlocked', { count: issues.length })
+                    : undefined
+                }
+                disabled={issues.length > 0 || busy}
+                loading={status === 'publishing'}
+                onClick={() => void publish()}
+              >
+                {t('chatbotEditor.publish')}
+              </Button>
             </>
-          ) : (
-            <ChatTreePanel draft={draft} treeIssues={treeIssues} ctx={ctx} />
-          )}
+          }
+        />
+      ) : (
+        <Stack direction="row" gap="none" style={bodyStyle}>
+          <Stack style={canvasStyle}>
+            <ChatTreeCanvas
+              draft={draft}
+              language={language}
+              selectedNodeId={selectedNodeId}
+              onSelect={(nodeId) => editor().select(nodeId)}
+              issuesByNode={issuesByNode}
+              facts={ctx.facts}
+              t={t}
+              uiLanguage={uiLanguage}
+              readQuoted={readQuoted}
+              rtl={rtl}
+            />
+          </Stack>
+          <Stack
+            as="aside"
+            aria-label={t('chatbotEditor.panel')}
+            style={panelStyle}
+          >
+            {selectedNode && selectedNodeId ? (
+              <>
+                <Button
+                  variant="ghost"
+                  intent="cancel"
+                  onClick={() => editor().select(null)}
+                >
+                  {t('chatbotEditor.closePanel')}
+                </Button>
+                <ChatNodePanel
+                  key={selectedNodeId}
+                  nodeId={selectedNodeId}
+                  node={selectedNode}
+                  draft={draft}
+                  base={base}
+                  ctx={ctx}
+                />
+              </>
+            ) : (
+              <ChatTreePanel draft={draft} treeIssues={treeIssues} ctx={ctx} />
+            )}
+          </Stack>
         </Stack>
-      </Stack>
+      )}
     </Stack>
   );
 }
@@ -321,15 +417,21 @@ function ChatTreeEditorBody({
  * One editor per page (its state is the `useChatTreeEditorStore` singleton). Give it a height (it
  * fills its parent, at least 70% of the viewport; the side panel scrolls inside it). The canvas
  * opens on the first start point at full size. Without the config entry it says so. Client only.
+ * With `workshop` (off by default) it shows the workshop mind map instead of the canvas and panel
+ * (`ChatTreeWorkshop`: one bar with the kinds legend (hotkeys 1-4), language, state, save and
+ * publish; Enter / Tab to add cards, live typing, left-to-right layout, "to finish" list), on the
+ * same draft: turn it off to finish the details in the panel. `source` loads, saves and
+ * publishes the document elsewhere than the bot's rows (a host with one tree per client).
  *
  * @example
  * ```tsx
  * import { ChatTreeEditor } from '@donotdev/ai/chatbot/editor';
  *
  * <ChatTreeEditor languages={['fr', 'en']} />
+ * <ChatTreeEditor languages={['fr']} workshop={{ business: 'Acme' }} source={clientTreeSource} />
  * ```
  *
- * @param props - Languages, callbacks
+ * @param props - Languages, callbacks, workshop mode, document source
  * @returns The editor (nothing during the server render)
  */
 export function ChatTreeEditor(props: ChatTreeEditorProps) {

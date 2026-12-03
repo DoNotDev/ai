@@ -4,8 +4,10 @@
 /**
  * @fileoverview Chat reply buttons and choice list
  * @description WhatsApp interactive messages under a bot bubble: up to `CHAT_REPLY_BUTTONS_MAX`
- * (3) choices as reply buttons attached to the bubble (stacked, full bubble width, text in
- * `--chat-reply`, hairline separators; a keyboard focus ring is drawn inside the button only,
+ * (3) choices as reply buttons attached to the bubble (stacked, full bubble width, on
+ * `--chat-reply-background`, default the visitor's neutral `--chat-bubble-out`: they are the
+ * visitor's answers, while the bot's text above keeps the brand tint, owner decision 2026-12-02;
+ * text in `--chat-reply`, hairline separators; a keyboard focus ring is drawn inside the button only,
  * rounded with the bubble's corners, nothing outside it); more as one "see options" button opening a bottom sheet list inside
  * the chat panel (Radix Dialog, the primitive of every framework sheet: focus trapped, Escape
  * closes the list only). Used for the live menu and for the rating follow-ups (end rating, skip).
@@ -86,7 +88,18 @@ const lastReplyStyle = {
   borderEndEndRadius: 'var(--radius-floating)',
 };
 
-const repliesStyle = { display: 'flex', flexDirection: 'column' } as const;
+/**
+ * The replies' block, closing the bubble: the visitor's neutral surface under the bot's tinted
+ * text (on the block, not the buttons: a ghost button keeps its hover tint), its bottom corners
+ * the bubble's.
+ */
+const repliesStyle = {
+  display: 'flex',
+  flexDirection: 'column',
+  background: 'var(--chat-reply-background)',
+  borderEndStartRadius: 'var(--radius-floating)',
+  borderEndEndRadius: 'var(--radius-floating)',
+} as const;
 
 /** The list: inside the panel, above a scrim, from its bottom edge. */
 const scrimStyle = {
@@ -181,16 +194,18 @@ export function ChatChoices({
 
   return (
     <SheetPrimitive open={open} onOpenChange={setOpen}>
-      <Button
-        variant="ghost"
-        icon={List}
-        style={lastReplyStyle}
-        aria-haspopup="dialog"
-        disabled={disabled}
-        onClick={() => setOpen(true)}
-      >
-        {t('chatbot.options')}
-      </Button>
+      <div style={repliesStyle}>
+        <Button
+          variant="ghost"
+          icon={List}
+          style={lastReplyStyle}
+          aria-haspopup="dialog"
+          disabled={disabled}
+          onClick={() => setOpen(true)}
+        >
+          {t('chatbot.options')}
+        </Button>
+      </div>
       <SheetPortalPrimitive container={panel}>
         <SheetOverlayPrimitive style={scrimStyle} />
         <SheetContentPrimitive

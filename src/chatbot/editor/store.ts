@@ -4,11 +4,12 @@
  * @fileoverview Chat tree editor store
  * @description The editor's state (Zustand, `createDoNotDevStore`): the base document (published
  * version; none before the first publish), the draft being edited, selection, language,
- * save/publish status. Edits are the pure functions of `edits.ts` applied to the draft; storage
- * is the bot's CRUD calls (`../storage`: draft row, release rows then version row). One editor
- * per page (singleton store).
+ * save/publish status, undo / redo history. Edits are the pure functions of `edits.ts` (and
+ * `workshop.ts`) applied to the draft, each one undoable; storage is a document source: by default
+ * the bot's CRUD calls (`../storage`: draft row, release rows then version row), or the host's own
+ * (`ChatTreeDocumentSource`). One editor per page (singleton store).
  *
- * @version 0.2.0
+ * @version 0.4.0
  * @since 0.3.3
  * @author AMBROISE PARK Consulting
  */
@@ -50,6 +51,49 @@ import {
 } from './edits';
 import type { ChatNodeDefaults } from './edits';
 
+/**
+ * Where the editor loads, saves and publishes its document. Default: the app bot's CRUD storage
+ * ({@link chatbotDocumentSource}); a host that keeps its trees elsewhere (one tree per client, its
+ * own table and versions) passes its own.
+ */
+export interface ChatTreeDocumentSource {
+  /**
+   * The stored draft (null: none) and the published version (null: never published). The editor
+   * edits the draft, else the published version, else an empty document
+   * (`createEmptyChatTreeDocument(bot)`).
+   */
+  load(): Promise<{
+    draft: ChatTreeDocument | null;
+    published: ChatTreeDocument | null;
+  }>;
+  /** Stores the draft ("Save draft"; also before a publish), host contract written in. */
+  saveDraft(document: ChatTreeDocument): Promise<void>;
+  /** Publishes the (already saved) document; returns the stored version, `version` = its new number. */
+  publish(document: ChatTreeDocument): Promise<ChatTreeDocument>;
+}
+
+/**
+ * The default document source: the bot's rows through the CRUD layer (`loadChatDraft`,
+ * `loadPublishedChatDocument`, `saveChatDraft`, `publishChatDocument`).
+ *
+ * @param bot - Bot id (`appConfig.ai.chatbot.bot`)
+ * @returns Source
+ */
+export const chatbotDocumentSource = (bot: string): ChatTreeDocumentSource => ({
+  load: async () => {
+    const [published, draft] = await Promise.all([
+      loadPublishedChatDocument(bot),
+      loadChatDraft(bot),
+    ]);
+    return { draft, published };
+  },
+  saveDraft: (document) => saveChatDraft(document),
+  publish: (document) => publishChatDocument(document),
+});
+
+/** Drafts kept for undo (older ones are dropped). */
+export const CHAT_EDITOR_HISTORY_MAX = 200;
+
 /** What failed last (the editor shows a translated message; details go to the console). */
 export type ChatTreeEditorErrorKind =
   'load' | 'save' | 'publish' | 'invalid' | 'edit';
@@ -67,21 +111,54 @@ export interface ChatTreeEditorState {
   language: string;
   status: 'idle' | 'loading' | 'saving' | 'publishing';
   error: ChatTreeEditorErrorKind | null;
+  /** Where the document was loaded from (saves and publishes go there too); null before a load. */
+  source: ChatTreeDocumentSource | null;
+  /** Drafts before each edit, oldest first (at most {@link CHAT_EDITOR_HISTORY_MAX}); `undo` goes back one. */
+  past: readonly ChatTreeDocument[];
+  /** Drafts undone, most recent last; `redo` brings the last one back. Cleared by a new edit. */
+  future: readonly ChatTreeDocument[];
 
   /**
-   * Loads the bot's draft (else the published version, else an empty document,
-   * `createEmptyChatTreeDocument`) through the CRUD layer; the base is the published version
-   * (null when none).
+   * Loads the draft (else the published version, else an empty document,
+   * `createEmptyChatTreeDocument(bot)`) from `source` (default: the bot's CRUD storage,
+   * {@link chatbotDocumentSource}); the base is the published version (null when none). Saves and
+   * publishes go to the same source.
    */
-  load(bot: string): Promise<void>;
-  /** Starts editing a document already in hand (tests, previews). */
-  open(base: ChatTreeDocument | null, draft: ChatTreeDocument): void;
+  load(bot: string, source?: ChatTreeDocumentSource): Promise<void>;
+  /**
+   * Starts editing a document already in hand (tests, previews); saves and publishes go to
+   * `source` (default: the CRUD storage of the bot `draft.tenantId`).
+   */
+  open(
+    base: ChatTreeDocument | null,
+    draft: ChatTreeDocument,
+    source?: ChatTreeDocumentSource
+  ): void;
   select(nodeId: string | null): void;
   setLanguage(language: string): void;
   clearError(): void;
 
-  /** Sets a text; returns the placeholders it would drop (then nothing changes). */
-  setText(language: string, key: string, text: string): string[];
+  /**
+   * Applies any pure edit to the draft (one undo step, however many changes it makes). An edit
+   * that throws is refused: logged, error `edit`, draft unchanged.
+   */
+  edit(change: (draft: ChatTreeDocument) => ChatTreeDocument): boolean;
+  /** Goes back to the draft before the last edit; false when there is none. */
+  undo(): boolean;
+  /** Brings back the last undone edit; false when there is none. */
+  redo(): boolean;
+
+  /**
+   * Sets a text; returns the placeholders it would drop (then nothing changes). `group`: the
+   * consecutive edits with the same group are one undo step (a title typed live, committed as the
+   * visitor types).
+   */
+  setText(
+    language: string,
+    key: string,
+    text: string,
+    group?: string
+  ): string[];
   addNode(
     nodeId: string,
     kind: ChatNodeKind,
@@ -111,13 +188,13 @@ export interface ChatTreeEditorState {
   /** Removes the texts no step uses and no lookup of `contract` declares (`unreferencedText`). */
   removeUnreferencedTexts(contract: ChatHostContract): boolean;
 
-  /** Saves the draft, with the host contract written into it (CRUD: the bot's draft row). */
+  /** Saves the draft, with the host contract written into it, to the source (default: the bot's draft row). */
   saveDraft(contract: ChatHostContract): Promise<boolean>;
   /**
    * Publishes the draft (the host contract written into it, saved first) when it has no problem
-   * (`validateChatTreeDocument` against the contract, role x tier cuts included): version N =
-   * latest + 1, one release row per role x tier x language, then the version row
-   * (`publishChatDocument`); the published version becomes base and draft. Returns it, or null
+   * (`validateChatTreeDocument` against the contract, role x tier cuts included), through the
+   * source (default: version N = latest + 1, one release row per role x tier x language, then the
+   * version row, `publishChatDocument`); the published version becomes base and draft. Returns it, or null
    * (problems: error `invalid`; storage failure: error `publish`, publish again).
    */
   publish(contract: ChatHostContract): Promise<ChatTreeDocument | null>;
@@ -131,15 +208,33 @@ export const useChatTreeEditorStore = createDoNotDevStore<ChatTreeEditorState>({
   name: 'ai-chat-tree-editor',
   lifecycle: false,
   createStore: (set, get) => {
-    /** Applies a pure edit to the draft; an invalid edit is logged and flagged, never thrown. */
+    /** Group of the last edit applied (see `setText`); any other edit, undo or load ends it. */
+    let lastGroup: string | null = null;
+
+    /**
+     * Applies a pure edit to the draft (one undo step, or part of the last one when it continues
+     * the same `group`); an invalid edit is logged and flagged, never thrown.
+     */
     const apply = (
-      edit: (draft: ChatTreeDocument) => ChatTreeDocument
+      edit: (draft: ChatTreeDocument) => ChatTreeDocument,
+      group: string | null = null
     ): boolean => {
-      const { draft } = get();
+      const { draft, past } = get();
       if (!draft) return false;
       try {
         const next = edit(draft);
-        if (next !== draft) set({ draft: next, dirty: true });
+        if (next !== draft) {
+          const continues = group !== null && group === lastGroup;
+          set({
+            draft: next,
+            dirty: true,
+            past: continues
+              ? past
+              : [...past, draft].slice(-CHAT_EDITOR_HISTORY_MAX),
+            future: [],
+          });
+          lastGroup = group;
+        }
         return true;
       } catch (error) {
         console.error('[ChatTreeEditor] edit refused', error);
@@ -156,48 +251,84 @@ export const useChatTreeEditorStore = createDoNotDevStore<ChatTreeEditorState>({
       language: '',
       status: 'idle',
       error: null,
+      source: null,
+      past: [],
+      future: [],
 
-      load: async (bot) => {
-        set({ status: 'loading', error: null });
+      load: async (bot, source = chatbotDocumentSource(bot)) => {
+        set({ status: 'loading', error: null, source });
         try {
-          const [published, draft] = await Promise.all([
-            loadPublishedChatDocument(bot),
-            loadChatDraft(bot),
-          ]);
+          const { draft, published } = await source.load();
           const base = published;
           const start = draft ?? base ?? createEmptyChatTreeDocument(bot);
+          lastGroup = null;
           set({
             base,
             draft: start,
             dirty: false,
             selectedNodeId: null,
             status: 'idle',
+            past: [],
+            future: [],
           });
         } catch (error) {
           console.error('[ChatTreeEditor] load failed', error);
           set({ status: 'idle', error: 'load' });
         }
       },
-      open: (base, draft) =>
+      open: (base, draft, source = chatbotDocumentSource(draft.tenantId)) => {
+        lastGroup = null;
         set({
           base,
           draft,
+          source,
           dirty: false,
           selectedNodeId: null,
           status: 'idle',
           error: null,
-        }),
+          past: [],
+          future: [],
+        });
+      },
       select: (selectedNodeId) => set({ selectedNodeId }),
       setLanguage: (language) => set({ language }),
       clearError: () => set({ error: null }),
 
-      setText: (language, key, text) => {
+      edit: (change) => apply(change),
+      undo: () => {
+        lastGroup = null;
+        const { draft, past, future } = get();
+        const previous = past[past.length - 1];
+        if (!draft || !previous) return false;
+        set({
+          draft: previous,
+          dirty: true,
+          past: past.slice(0, -1),
+          future: [...future, draft],
+        });
+        return true;
+      },
+      redo: () => {
+        lastGroup = null;
+        const { draft, past, future } = get();
+        const next = future[future.length - 1];
+        if (!draft || !next) return false;
+        set({
+          draft: next,
+          dirty: true,
+          past: [...past, draft].slice(-CHAT_EDITOR_HISTORY_MAX),
+          future: future.slice(0, -1),
+        });
+        return true;
+      },
+
+      setText: (language, key, text, group) => {
         let dropped: string[] = [];
         apply((draft) => {
           const result = setChatText(draft, get().base, language, key, text);
           dropped = result.dropped;
           return result.document;
-        });
+        }, group ?? null);
         return dropped;
       },
       addNode: (nodeId, kind, defaults) =>
@@ -239,11 +370,11 @@ export const useChatTreeEditorStore = createDoNotDevStore<ChatTreeEditorState>({
         apply((draft) => removeUnreferencedChatTexts(draft, contract)),
 
       saveDraft: async (contract) => {
-        const { draft } = get();
-        if (!draft) return false;
+        const { draft, source } = get();
+        if (!draft || !source) return false;
         set({ status: 'saving', error: null });
         try {
-          await saveChatDraft({ ...draft, contract });
+          await source.saveDraft({ ...draft, contract });
           // Edits made while saving stay dirty.
           set({ status: 'idle', dirty: get().draft !== draft });
           return true;
@@ -254,8 +385,8 @@ export const useChatTreeEditorStore = createDoNotDevStore<ChatTreeEditorState>({
         }
       },
       publish: async (contract) => {
-        const { draft } = get();
-        if (!draft) return null;
+        const { draft, source } = get();
+        if (!draft || !source) return null;
         const document = { ...draft, contract };
         if (validateChatTreeDocument(document, contract).length > 0) {
           set({ error: 'invalid' });
@@ -263,8 +394,8 @@ export const useChatTreeEditorStore = createDoNotDevStore<ChatTreeEditorState>({
         }
         set({ status: 'publishing', error: null });
         try {
-          await saveChatDraft(document);
-          const published = await publishChatDocument(document);
+          await source.saveDraft(document);
+          const published = await source.publish(document);
           // Edits made while publishing stay in the draft, now based on the new version.
           const current = get().draft;
           const edited = current !== null && current !== draft;

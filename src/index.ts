@@ -25,6 +25,7 @@ export { calculateCost, formatCost, mergeCosts, EMPTY_COST } from './cost';
 export {
   attachChatEngine,
   chatbotStatusOf,
+  setChatbotLauncher,
   setChatbotOpen,
   setChatbotRuntime,
   useChatbot,
@@ -33,10 +34,19 @@ export {
 export type {
   ChatbotRuntimeState,
   ChatbotStoreState,
+  ChatLauncherTeaser,
 } from './chatbot/useChatbot';
 export {
   getChatbotHostHook,
+  getChatbotLauncher,
   hasChatbotHost,
   registerChatbotHost,
+  registerChatbotLauncher,
 } from './chatbot/host';
-export type { ChatbotHost, UseChatbotHost } from './chatbot/host';
+export type {
+  ChatbotHost,
+  ChatbotLauncherOptions,
+  UseChatbotHost,
+} from './chatbot/host';
+// The framework's mount (launcher in the server HTML, the bot's chunk loaded on intent).
+export { ChatBotMount } from './chatbot/ChatBotMount';

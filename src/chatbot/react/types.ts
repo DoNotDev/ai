@@ -76,6 +76,12 @@ export interface ChatWidgetProps extends Omit<UseChatEngineConfig, 'onTurn' | 'c
   /** Accessible label of the launcher (tenant namespace). Default: `ai:chatbot.defaults.launcher`. */
   launcherLabel?: ChatText;
   /**
+   * Render the launcher (default true). False when a launcher is mounted elsewhere, as the
+   * framework's `ChatBot` does (it renders the launcher in the server HTML): the widget then
+   * hands its busy state and teaser to that launcher and renders only the panel.
+   */
+  launcher?: boolean;
+  /**
    * Run the engine without rendering anything (the app renders its own UI with `useChatbot`).
    * Default false.
    */
@@ -124,18 +130,20 @@ export type ChatAvatar = (state: {
   speaking: boolean;
   open: boolean;
   placement: 'launcher' | 'header';
+  /** Translates a key (`ns:key` quotes another namespace) in the visitor's language, also in the server HTML. */
+  t: (key: string) => string;
 }) => ReactNode;
 
 /**
  * How the framework widget of a published bot looks and behaves (`ChatbotHost.widget`): the
- * presentation props of `ChatWidget`, all optional (framework defaults).
+ * presentation props of `ChatWidget`, all optional (framework defaults). The launcher's
+ * `avatar` and label are not here: the launcher is in the server HTML, before the host hook
+ * runs (`registerChatbotLauncher`).
  */
 export type ChatBotWidgetOptions = Partial<
   Pick<
     ChatWidgetProps,
     | 'title'
-    | 'avatar'
-    | 'launcherLabel'
     | 'teaser'
     | 'defaultOpen'
     | 'uploadImage'

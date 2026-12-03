@@ -4,8 +4,12 @@ import type { ChatAskField } from '@donotdev/core';
 
 import type { ChatEngineState, ChatMessage } from '../../types';
 import {
+  CHAT_PACE,
   COMPACT_QUERY,
   buildAnswers,
+  getPaceDelay,
+  getRevealTimes,
+  getShownCount,
   changedFacts,
   getActiveMessageId,
   getLatestLiveMessageId,
@@ -252,5 +256,81 @@ describe('transcriptFileName', () => {
 describe('COMPACT_QUERY', () => {
   it('is below the framework tablet breakpoint', () => {
     expect(COMPACT_QUERY).toBe(`(max-width: ${BREAKPOINT_THRESHOLDS.tablet - 1}px)`);
+  });
+});
+
+describe('typing pace', () => {
+  const tr = (text: { key: string }) => text.key;
+  const text = (key: string): ChatMessage['outputs'] => [{ type: 'text', text: { key } }];
+  const at = (id: string, actor: 'bot' | 'user', iso: string, outputs: ChatMessage['outputs']) => ({
+    ...msg(id, actor, 'n', outputs),
+    at: iso,
+  });
+
+  it('keeps a bot message between the min and max, by the length of its text', () => {
+    expect(getPaceDelay(msg('a', 'bot', 'n', text('hi')), tr)).toBe(CHAT_PACE.minMs);
+    expect(getPaceDelay(msg('b', 'bot', 'n', text('x'.repeat(100))), tr)).toBe(
+      CHAT_PACE.baseMs + 100 * CHAT_PACE.perCharMs
+    );
+    expect(getPaceDelay(msg('c', 'bot', 'n', text('x'.repeat(1000))), tr)).toBe(CHAT_PACE.maxMs);
+  });
+
+  it('never delays the visitor, an action alone, a pending lookup or an error', () => {
+    expect(getPaceDelay(msg('u', 'user', 'n', [{ type: 'userText', value: 'hello' }]), tr)).toBe(0);
+    expect(getPaceDelay(msg('a', 'bot', 'n', [{ type: 'action', action: 'openCart' }]), tr)).toBe(0);
+    expect(getPaceDelay(msg('p', 'bot', 'n', [{ type: 'pending' }]), tr)).toBe(0);
+    expect(getPaceDelay(msg('e', 'bot', 'n', [{ type: 'error', text: { key: 'oops' } }]), tr)).toBe(0);
+  });
+
+  it('chains bot messages and counts work already done as typing time', () => {
+    const t0 = Date.parse('2026-01-01T00:00:00Z');
+    const messages = [
+      at('u', 'user', '2026-01-01T00:00:00Z', [{ type: 'userText', value: 'hi' }]),
+      at('b1', 'bot', '2026-01-01T00:00:00.010Z', text('a')),
+      at('b2', 'bot', '2026-01-01T00:00:00.020Z', text('b')),
+      // An AI answer that took 5 s: no extra wait.
+      at('b3', 'bot', '2026-01-01T00:00:05Z', text('c')),
+    ];
+    const times = getRevealTimes(messages, (m) => (m.actor === 'user' ? 0 : 1000));
+    expect(times).toEqual([t0, t0 + 1000, t0 + 2000, t0 + 5000]);
+  });
+
+  it('shows the prefix whose time has come, and the visitor message with all before it', () => {
+    const t0 = Date.parse('2026-01-01T00:00:00Z');
+    const messages = [
+      at('b1', 'bot', '2026-01-01T00:00:00Z', text('a')),
+      at('b2', 'bot', '2026-01-01T00:00:00Z', text('b')),
+      at('u', 'user', '2026-01-01T00:00:00.500Z', [{ type: 'userText', value: 'hi' }]),
+    ];
+    const times = getRevealTimes(messages, () => 1000);
+    expect(times).toEqual([t0 + 1000, t0 + 2000, t0 + 500]);
+    expect(getShownCount(times.slice(0, 2), t0 + 1500)).toBe(1);
+    expect(getShownCount(times.slice(0, 2), t0 + 400)).toBe(0);
+    expect(getShownCount(times, t0 + 500)).toBe(3);
+  });
+
+  it('shows a message with an action at once, with all before it; the next waits from it', () => {
+    const t0 = Date.parse('2026-01-01T00:00:00Z');
+    const messages = [
+      at('b1', 'bot', '2026-01-01T00:00:00Z', text('a')),
+      at('act', 'bot', '2026-01-01T00:00:00Z', [
+        ...text('opening the login'),
+        { type: 'action', action: 'openLogin' },
+      ]),
+      at('b2', 'bot', '2026-01-01T00:00:00Z', text('c')),
+    ];
+    const times = getRevealTimes(messages, () => 1000);
+    expect(times).toEqual([t0 + 1000, t0, t0 + 1000]);
+    expect(getShownCount(times, t0)).toBe(2);
+    expect(getShownCount(times, t0 + 1000)).toBe(3);
+  });
+
+  it('shows a restored conversation at once', () => {
+    const messages = [
+      at('b1', 'bot', '2025-06-01T10:00:00Z', text('a')),
+      at('b2', 'bot', '2025-06-01T10:00:00Z', text('b')),
+    ];
+    const times = getRevealTimes(messages, () => CHAT_PACE.maxMs);
+    expect(getShownCount(times, Date.now())).toBe(2);
   });
 });
