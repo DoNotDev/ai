@@ -1,17 +1,34 @@
 import { inspect } from 'node:util';
 
 import { describe, it, expect, vi } from 'vitest';
+import { CHAT_RESERVED_INTENTS, CHAT_ROUTE } from '@donotdev/core';
 import type {
+  ChatMessage,
   ChatNode,
+  ChatRating,
   ChatTenant,
   ChatTree,
   ChatTurnRecord,
 } from '@donotdev/core';
 
-import { createChatEngine } from '../engine';
-import type { ChatEngineConfig, ChatResolverResult } from '../types';
+import {
+  CHAT_RECOVERY_NODES,
+  createChatEngine,
+  isChatAnswer,
+} from '../engine';
+import type {
+  ChatConversationState,
+  ChatEngineConfig,
+  ChatResolverResult,
+} from '../types';
 
 const t = (key: string) => ({ key });
+
+/** The framework-reserved intents of a tree without `knowledge` (no `faq`). */
+const RESERVED_IDS = CHAT_RESERVED_INTENTS.filter((id) => id !== 'faq');
+
+/** Their candidate ids, offered on every typed message. */
+const RESERVED = RESERVED_IDS.map((id) => `intent:${id}`);
 
 function tenantOf(
   nodes: Record<string, ChatNode>,
@@ -20,7 +37,7 @@ function tenantOf(
   return {
     id: 'shop',
     namespace: 'chat',
-    tree: { version: 1, roots: [{ node: 'start' }], nodes, ...extra },
+    tree: { version: 1, welcome: { public: 'start' }, nodes, ...extra },
   };
 }
 
@@ -49,45 +66,36 @@ const lastOutputs = (e: ReturnType<typeof make>['engine']) => {
   return msgs[msgs.length - 1]?.outputs;
 };
 
-describe('root selection', () => {
+describe('welcome per level', () => {
   const tenant = tenantOf(
     {
       pro: { kind: 'message', text: t('pro') },
-      web: { kind: 'message', text: t('web') },
-      voice: { kind: 'message', text: t('voice') },
+      member: { kind: 'message', text: t('member') },
       guest: { kind: 'message', text: t('guest') },
     },
-    {
-      roots: [
-        { when: { fact: 'isPro', op: 'truthy' }, node: 'pro' },
-        { when: { fact: 'channel', op: 'eq', value: 'voice' }, node: 'voice' },
-        { when: { fact: 'channel', op: 'eq', value: 'web' }, node: 'web' },
-        { node: 'guest' },
-      ],
-    }
+    { welcome: { public: 'guest', customer: 'member', pro: 'pro' } }
   );
-
-  it('picks by facts', async () => {
-    const { engine } = make(tenant, { facts: { isPro: true } });
+  const first = async (target: ChatTenant, facts: ChatEngineConfig['facts'] = {}) => {
+    const { engine } = make(target, { facts });
     await engine.start();
-    expect(engine.getState().messages[0]?.nodeId).toBe('pro');
+    return engine.getState().messages[0]?.nodeId;
+  };
+
+  it("starts on the visitor's level's welcome (the audience fact; none: public)", async () => {
+    expect(await first(tenant, { audience: 'pro' })).toBe('pro');
+    expect(await first(tenant, { audience: 'customer' })).toBe('member');
+    expect(await first(tenant)).toBe('guest');
   });
 
-  it('picks by channel fact', async () => {
-    const web = make(tenant);
-    await web.engine.start();
-    expect(web.engine.getState().messages[0]?.nodeId).toBe('web');
-    const voice = make(tenant, { channel: 'voice' });
-    await voice.engine.start();
-    expect(voice.engine.getState().messages[0]?.nodeId).toBe('voice');
+  it("a level without its own welcome starts on the nearest lower level's", async () => {
+    expect(await first(tenant, { audience: 'staff' })).toBe('pro');
+    expect(await first(tenantOf(tenant.tree.nodes, { welcome: { public: 'guest' } }), { audience: 'customer' })).toBe('guest');
   });
 
-  it('throws when no root matches', async () => {
-    const only = tenantOf(
-      { a: { kind: 'message', text: t('a') } },
-      { roots: [{ when: { fact: 'x', op: 'truthy' }, node: 'a' }] }
-    );
-    await expect(make(only).engine.start()).rejects.toThrow(/no root/);
+  it('throws when no welcome is at or below the level, or the audience fact is no level', async () => {
+    const proOnly = tenantOf(tenant.tree.nodes, { welcome: { pro: 'pro' } });
+    await expect(make(proOnly).engine.start()).rejects.toThrow(/no welcome step for level "public"/);
+    await expect(make(tenant, { facts: { audience: 'vip' } }).engine.start()).rejects.toThrow(/not a level/);
   });
 
   it('start twice throws', async () => {
@@ -96,8 +104,8 @@ describe('root selection', () => {
     await expect(engine.start()).rejects.toThrow(/already started/);
   });
 
-  it('start(at) runs that node instead of the roots (a teaser topic)', async () => {
-    const { engine } = make(tenant, { facts: { isPro: true } });
+  it('start(at) runs that node instead of the welcome (a teaser topic)', async () => {
+    const { engine } = make(tenant, { facts: { audience: 'pro' } });
     await engine.start('guest');
     const state = engine.getState();
     expect(state.messages.map((m) => m.nodeId)).toEqual(['guest']);
@@ -107,7 +115,7 @@ describe('root selection', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const { engine } = make(tenant);
     await engine.start('nope');
-    expect(engine.getState()).toMatchObject({ status: 'ended', currentNodeId: '@recovery:end' });
+    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: '@recovery:end' });
     expect(lastOutputs(engine)).toEqual([{ type: 'text', text: { key: 'ai:chatbot.recovery.text' } }]);
     error.mockRestore();
   });
@@ -161,12 +169,15 @@ describe('message and menu', () => {
     expect(engine.getState().messages.at(-1)?.nodeId).toBe('ordersMsg');
   });
 
-  // Regression (owner 2026-12-01, UAT): "Un autre profil" (shown while the cart was empty) did
-  // nothing once a result card added a product: choose() re-checked its `when` with the new facts.
-  it('a shown reply still works after the facts change; a reply never shown stays refused', async () => {
+  // D5 (owner 2026-12-04): a reply whose condition no longer holds is disabled, not picked;
+  // a reply never shown stays refused.
+  it('a shown reply whose condition turned false cannot be picked; a reply never shown stays refused', async () => {
     const { engine } = make(tenant, { facts: { signedIn: true } });
     await engine.start();
     engine.setFacts({ signedIn: false });
+    expect(engine.getState().disabledChoices).toEqual({ menu: ['orders'] });
+    await expect(engine.choose('orders')).rejects.toThrow(/cannot be picked now/);
+    engine.setFacts({ signedIn: true });
     await engine.choose('orders');
     expect(engine.getState().messages.at(-1)?.nodeId).toBe('ordersMsg');
 
@@ -193,7 +204,7 @@ describe('message and menu', () => {
     const user = turns.find((x) => x.actor === 'user');
     expect(user?.input).toEqual({ choiceId: 'help' });
     expect(user?.nodeId).toBe('menu');
-    expect(s.status).toBe('ended');
+    expect(s.status).toBe('waiting');
   });
 
   it('choose throws when not waiting on a menu', async () => {
@@ -211,100 +222,151 @@ describe('message and menu', () => {
     });
     const { engine } = make(empty);
     await engine.start();
-    expect(engine.getState().status).toBe('ended');
+    expect(engine.getState().status).toBe('waiting');
     expect(lastOutputs(engine)).toEqual([{ type: 'text', text: t('nothing') }]);
   });
 });
 
-describe('action', () => {
-  const tenant = tenantOf({
+describe('action: runs only from a press of the button leading straight to it', () => {
+  const cart: ChatNode = {
+    kind: 'action',
+    action: 'openCart',
+    payload: { tab: 'items', n: 2 },
+    text: t('opening'),
+    label: t('cart.button'),
+    next: 'done',
+  };
+  const nodes: Record<string, ChatNode> = {
     start: {
-      kind: 'action',
-      action: 'openCart',
-      payload: { tab: 'items', n: 2 },
-      text: t('opening'),
-      next: 'done',
+      kind: 'menu',
+      text: t('hi'),
+      choices: [
+        { id: 'cart', label: t('cart'), next: 'cart' },
+        { id: 'info', label: t('info'), next: 'info' },
+      ],
     },
+    info: { kind: 'message', text: t('info.text'), next: 'cart' },
+    cart,
     done: { kind: 'message', text: t('done') },
-  });
+  };
+  const offer = {
+    type: 'choices',
+    nodeId: '@action:cart',
+    choices: [{ id: 'openCart', label: t('cart.button') }],
+  };
 
-  it('calls the handler with payload and context, emits action output', async () => {
+  it('a reply straight to an action runs it: its line, the action, then next', async () => {
     const handler = vi.fn();
-    const { engine } = make(tenant, { actions: { openCart: handler }, facts: { a: 1 } });
+    const { engine } = make(tenantOf(nodes), { actions: { openCart: handler }, facts: { a: 1 } });
     await engine.start();
+    await engine.choose('cart');
     expect(handler).toHaveBeenCalledWith(
       { tab: 'items', n: 2 },
-      { nodeId: 'start', facts: { a: 1, channel: 'web' }, conversationId: 'conv-1', channel: 'web' }
+      { nodeId: 'cart', facts: { a: 1, channel: 'web' }, conversationId: 'conv-1', channel: 'web' }
     );
-    expect(engine.getState().messages[0]?.outputs).toEqual([
+    expect(engine.getState().messages.at(-2)?.outputs).toEqual([
       { type: 'text', text: t('opening') },
       { type: 'action', action: 'openCart', payload: { tab: 'items', n: 2 } },
     ]);
-    expect(engine.getState().messages).toHaveLength(2);
+    expect(engine.getState().messages.at(-1)?.nodeId).toBe('done');
   });
 
-  it('missing handler throws and ends the conversation', async () => {
-    const { engine } = make(tenant);
-    await expect(engine.start()).rejects.toThrow(/"openCart".*not registered/);
-    expect(engine.getState().status).toBe('ended');
+  it('a reply → message → action shows the button, never runs it; pressing the button does', async () => {
+    const handler = vi.fn();
+    const { engine } = make(tenantOf(nodes), { actions: { openCart: handler } });
+    await engine.start();
+    await engine.choose('info');
+    expect(handler).not.toHaveBeenCalled();
+    expect(engine.getState().messages.at(-1)?.outputs).toEqual([{ type: 'text', text: t('opening') }, offer]);
+    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: '@action:cart' });
+    await engine.choose('openCart');
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(engine.getState().messages.at(-1)?.nodeId).toBe('done');
+  });
+
+  it('a start point that is an action shows the button; without a title the contract action\'s', async () => {
+    const handler = vi.fn();
+    const { label: _label, ...untitled } = cart as Extract<ChatNode, { kind: 'action' }>;
+    const { engine } = make(tenantOf({ ...nodes, start: { ...untitled, next: 'done' } }), {
+      actions: { openCart: handler },
+      actionLabels: { openCart: t('contract.cart') },
+    });
+    await engine.start();
+    expect(handler).not.toHaveBeenCalled();
+    expect(engine.getState().messages[0]?.outputs).toEqual([
+      { type: 'text', text: t('opening') },
+      { type: 'choices', nodeId: '@action:start', choices: [{ id: 'openCart', label: t('contract.cart') }] },
+    ]);
+  });
+
+  it('typed text routed to an action shows its button', async () => {
+    const handler = vi.fn();
+    const typed: ChatTenant = {
+      ...tenantOf(nodes),
+      tree: {
+        ...tenantOf(nodes).tree,
+        intents: [{ id: 'cart', intent: t('cart.intent'), next: 'cart' }],
+        freeText: { when: { all: [] } },
+      },
+    };
+    const { engine } = make(typed, {
+      actions: { openCart: handler },
+      router: async () => ({ target: 'intent:cart', confidence: 0.9 }),
+    });
+    await engine.start();
+    await engine.type('mon panier');
+    expect(handler).not.toHaveBeenCalled();
+    expect(engine.getState().messages.at(-1)?.outputs).toEqual([{ type: 'text', text: t('opening') }, offer]);
+  });
+
+  it('missing handler throws on the press; the conversation waits', async () => {
+    const { engine } = make(tenantOf(nodes));
+    await engine.start();
+    await expect(engine.choose('cart')).rejects.toThrow(/"openCart".*not registered/);
+    expect(engine.getState().status).toBe('waiting');
   });
 });
 
-describe('ask and resolve', () => {
+describe('prompt answer and resolve', () => {
   const nodes: Record<string, ChatNode> = {
-    start: {
-      kind: 'ask',
-      text: t('need'),
-      fields: [
-        { id: 'kind', kind: 'single', label: t('kind'), required: true, options: [{ value: 'a', label: t('a') }, { value: 'b', label: t('b') }] },
-        { id: 'tags', kind: 'multi', label: t('tags'), options: [{ value: 'x', label: t('x') }, { value: 'y', label: t('y') }] },
-        { id: 'note', kind: 'text', label: t('note'), maxLength: 5 },
-      ],
-      submit: t('go'),
-      next: 'res',
-    },
+    start: { kind: 'prompt', text: t('need'), answer: 'need', intent: t('need.intent'), next: 'res' },
     res: { kind: 'resolve', resolver: 'find', level: 'L2', pending: t('looking'), next: 'after', onError: 'err' },
     after: { kind: 'message', text: t('after') },
     other: { kind: 'message', text: t('other') },
     err: { kind: 'message', text: t('oops') },
   };
   const tenant = tenantOf(nodes);
+  /** Every message is on topic for the prompt. */
+  const router = async () => ({ target: 'step:start', confidence: 0.9 });
 
   const ok: ChatResolverResult = { outputs: [{ type: 'cards', kind: 'product', items: [{ id: 1 }] }] };
 
-  it('validates submit', async () => {
-    const { engine } = make(tenant, { resolvers: { find: async () => ok } });
-    await engine.start();
-    await expect(engine.submit({})).rejects.toThrow(/"kind" is required/);
-    await expect(engine.submit({ kind: 'z' })).rejects.toThrow(/one of its options/);
-    await expect(engine.submit({ kind: 'a', tags: 'x' })).rejects.toThrow(/array/);
-    await expect(engine.submit({ kind: 'a', tags: ['q'] })).rejects.toThrow(/array/);
-    await expect(engine.submit({ kind: 'a', note: 'toolong' })).rejects.toThrow(/exceeds 5/);
-    await expect(engine.submit({ kind: 'a', nope: 'x' })).rejects.toThrow(/unknown field/);
-    expect(engine.getState().status).toBe('waiting');
-  });
-
-  it('stores answers, records them on the user turn, passes them to the resolver', async () => {
+  it('stores the answer, records it on the user turn, passes it to the resolver', async () => {
     const find = vi.fn(async () => ok);
-    const { engine, turns } = make(tenant, { resolvers: { find } });
+    const { engine, turns } = make(tenant, { router, resolvers: { find } });
     await engine.start();
-    await engine.submit({ kind: 'a', tags: ['x', 'y'], note: '  hi ' });
-    expect(engine.getState().answers).toEqual({ start: { kind: 'a', tags: ['x', 'y'], note: 'hi' } });
-    expect(find.mock.calls[0]?.[0].answers).toEqual({ start: { kind: 'a', tags: ['x', 'y'], note: 'hi' } });
+    await engine.type('  dry skin ');
+    expect(engine.getState().answers).toEqual({ start: { need: 'dry skin' } });
+    expect(find.mock.calls[0]?.[0].answers).toEqual({ start: { need: 'dry skin' } });
     expect(find.mock.calls[0]?.[0].nodeId).toBe('res');
     expect(find.mock.calls[0]?.[0].facts).toEqual({ channel: 'web' });
     expect(find.mock.calls[0]?.[0].signal).toBeInstanceOf(AbortSignal);
     const user = turns.find((x) => x.actor === 'user');
-    expect(user?.input?.answers).toEqual({ kind: 'a', tags: ['x', 'y'], note: 'hi' });
-    expect(user?.outputs).toEqual([]);
+    expect(user?.input).toEqual({
+      text: 'dry skin',
+      route: { target: 'step:start', confidence: 0.9 },
+      answers: { need: 'dry skin' },
+    });
+    expect(user?.outputs).toEqual([{ type: 'userText', value: 'dry skin' }]);
   });
 
   it('shows pending, then replaces it (same message id) with the result', async () => {
     let release!: (r: ChatResolverResult) => void;
     const find = () => new Promise<ChatResolverResult>((res) => { release = res; });
-    const { engine } = make(tenant, { resolvers: { find } });
+    const { engine } = make(tenant, { router, resolvers: { find } });
     await engine.start();
-    const p = engine.submit({ kind: 'a' });
+    const p = engine.type('a');
+    await vi.waitFor(() => expect(engine.getState().messages.at(-1)?.nodeId).toBe('res'));
     const s = engine.getState();
     expect(s.status).toBe('running');
     const pending = s.messages.at(-1);
@@ -320,10 +382,11 @@ describe('ask and resolve', () => {
   it('inputs while running throw', async () => {
     let release!: (r: ChatResolverResult) => void;
     const find = () => new Promise<ChatResolverResult>((res) => { release = res; });
-    const { engine } = make(tenant, { resolvers: { find } });
+    const { engine } = make(tenant, { router, resolvers: { find } });
     await engine.start();
-    const p = engine.submit({ kind: 'a' });
-    await expect(engine.submit({ kind: 'a' })).rejects.toThrow(/not waiting/);
+    const p = engine.type('a');
+    await expect(engine.type('b')).rejects.toThrow(/not waiting/);
+    await vi.waitFor(() => expect(engine.getState().messages.at(-1)?.nodeId).toBe('res'));
     release(ok);
     await p;
   });
@@ -331,10 +394,11 @@ describe('ask and resolve', () => {
   it('resolver next overrides node next; level and cost go on the bot turn', async () => {
     const cost = { provider: 'p', model: 'm', inputTokens: 1, outputTokens: 2, usd: 0.01 };
     const { engine, turns } = make(tenant, {
+      router,
       resolvers: { find: async () => ({ ...ok, next: 'other', level: 'L1', cost }) },
     });
     await engine.start();
-    await engine.submit({ kind: 'a' });
+    await engine.type('a');
     expect(engine.getState().messages.at(-1)?.nodeId).toBe('other');
     const resTurn = turns.find((x) => x.nodeId === 'res');
     expect(resTurn?.level).toBe('L1');
@@ -342,17 +406,18 @@ describe('ask and resolve', () => {
   });
 
   it('missing resolver throws', async () => {
-    const { engine } = make(tenant);
+    const { engine } = make(tenant, { router });
     await engine.start();
-    await expect(engine.submit({ kind: 'a' })).rejects.toThrow(/"find".*not registered/);
+    await expect(engine.type('a')).rejects.toThrow(/"find".*not registered/);
   });
 
   it('resolver throw runs onError; failed attempt is a turn with no outputs and no cost', async () => {
     const { engine, turns } = make(tenant, {
+      router,
       resolvers: { find: async () => { throw new Error('boom'); } },
     });
     await engine.start();
-    await engine.submit({ kind: 'a' });
+    await engine.type('a');
     const s = engine.getState();
     expect(s.messages.at(-1)?.nodeId).toBe('err');
     expect(s.messages.some((m) => m.outputs.some((o) => o.type === 'pending'))).toBe(false);
@@ -451,15 +516,30 @@ describe('restart', () => {
 
   it('clears messages and answers', async () => {
     const t2 = tenantOf({
-      start: { kind: 'ask', fields: [{ id: 'q', kind: 'text', label: t('q'), maxLength: 5 }], submit: t('s'), next: 'start' },
+      start: { kind: 'prompt', answer: 'q', intent: t('q'), next: 'start' },
     });
-    const { engine } = make(t2);
+    const { engine } = make(t2, { router: async () => ({ target: 'step:start', confidence: 0.9 }) });
     await engine.start();
-    await engine.submit({ q: 'a' });
+    await engine.type('a');
+    expect(engine.getState().answers).toEqual({ start: { q: 'a' } });
     await engine.restart();
     const s = engine.getState();
     expect(s.answers).toEqual({});
     expect(s.messages).toHaveLength(1);
+  });
+
+  it('a restart starts a new conversation with the welcome; no turn carries a mark', async () => {
+    const t3 = tenantOf({
+      start: { kind: 'menu', text: t('q'), choices: [{ id: 'a', label: t('a'), next: 'start' }] },
+    });
+    const { engine, turns } = make(t3);
+    await engine.start();
+    const first = engine.getState().conversationId;
+    await engine.restart();
+    const next = engine.getState().conversationId;
+    expect(next).not.toBe(first);
+    const fresh = turns.filter((turn) => turn.conversationId === next);
+    expect(fresh.map((turn) => [turn.seq, turn.actor, turn.input ?? null])).toEqual([[1, 'bot', null]]);
   });
 });
 
@@ -469,26 +549,25 @@ describe('typed text', () => {
       kind: 'menu',
       text: t('pick'),
       choices: [
-        { id: 'orders', label: t('orders'), intent: t('orders.intent'), next: 'ordersMsg' },
+        { id: 'orders', label: t('orders'), next: 'ordersMsg' },
         { id: 'help', label: t('help'), next: 'helpMsg' },
       ],
     },
     ordersMsg: { kind: 'message', text: t('orders.body') },
     helpMsg: { kind: 'message', text: t('help.body') },
     shipping: { kind: 'message', text: t('shipping.body') },
-    fallback: { kind: 'message', text: t('fallback.body') },
   };
   const tree: Partial<ChatTree> = {
     intents: [
       { id: 'shipping', intent: t('shipping.intent'), next: 'shipping' },
       { id: 'pro', intent: t('pro.intent'), when: { fact: 'isPro', op: 'truthy' }, next: 'shipping' },
     ],
-    freeText: { when: { fact: 'signedIn', op: 'truthy' }, maxLength: 20, fallback: 'fallback' },
+    freeText: { when: { fact: 'signedIn', op: 'truthy' } },
   };
   const tenant = tenantOf(nodes, tree);
 
   it('canType is false for guests, without a router, and while running', async () => {
-    const router = vi.fn(async () => ({ target: null }));
+    const router = vi.fn(async () => ({ target: CHAT_ROUTE.UNCLEAR, confidence: 0.9 }));
     const guest = make(tenant, { router });
     await guest.engine.start();
     expect(guest.engine.getState().canType).toBe(false);
@@ -506,7 +585,7 @@ describe('typed text', () => {
   });
 
   it('setFacts recomputes canType and notifies', async () => {
-    const { engine } = make(tenant, { router: async () => ({ target: null }) });
+    const { engine } = make(tenant, { router: async () => ({ target: CHAT_ROUTE.UNCLEAR, confidence: 0.9 }) });
     await engine.start();
     const listener = vi.fn();
     engine.subscribe(listener);
@@ -515,9 +594,10 @@ describe('typed text', () => {
     expect(engine.getState().canType).toBe(true);
   });
 
-  it('routes typed text to a menu choice, with candidates built from menu + holding intents', async () => {
+  it('routes typed text to an intent; the candidates are intents only (a menu on screen adds none)', async () => {
     const router = vi.fn(async () => ({
-      target: 'choice:start:orders',
+      target: 'intent:shipping',
+      confidence: 0.94,
       cost: { provider: 'p', model: 'm', inputTokens: 5, outputTokens: 1, usd: 0.001 },
     }));
     const { engine, turns } = make(tenant, { facts: { signedIn: true }, router });
@@ -526,22 +606,30 @@ describe('typed text', () => {
     const input = router.mock.calls[0]?.[0];
     expect(input?.text).toBe('where is my order');
     expect(input?.candidates).toEqual([
-      { id: 'choice:start:orders', intent: t('orders.intent'), next: 'ordersMsg' },
-      { id: 'choice:start:help', intent: t('help'), next: 'helpMsg' },
       { id: 'intent:shipping', intent: t('shipping.intent'), next: 'shipping' },
+      { id: 'intent:greeting', intent: t('ai:chatbot.intents.greeting'), next: 'start' },
+      { id: 'intent:goodbye', intent: t('ai:chatbot.intents.goodbye'), next: '@goodbye' },
+      { id: 'intent:thanks', intent: t('ai:chatbot.intents.thanks'), next: '@thanks' },
+      { id: 'intent:isAI', intent: t('ai:chatbot.intents.isAI'), next: '@isAI' },
+      { id: 'intent:joke', intent: t('ai:chatbot.intents.joke'), next: '@joke' },
+      { id: 'intent:contact', intent: t('ai:chatbot.intents.contact'), next: '@action:@contact' },
     ]);
     const s = engine.getState();
     expect(s.messages.find((m) => m.actor === 'user')?.outputs).toEqual([
       { type: 'userText', value: 'where is my order' },
     ]);
-    expect(s.messages.at(-1)?.nodeId).toBe('ordersMsg');
+    expect(s.messages.at(-1)?.nodeId).toBe('shipping');
     const user = turns.find((x) => x.actor === 'user');
-    expect(user?.input).toEqual({ text: 'where is my order' });
+    // The routing is stored on the typed turn, for review.
+    expect(user?.input).toEqual({
+      text: 'where is my order',
+      route: { target: 'intent:shipping', confidence: 0.94 },
+    });
     expect(user?.cost?.usd).toBe(0.001);
   });
 
   it('routes to a global intent; conditional intent appears when its fact holds', async () => {
-    const router = vi.fn(async () => ({ target: 'intent:pro' }));
+    const router = vi.fn(async () => ({ target: 'intent:pro', confidence: 0.9 }));
     const { engine } = make(tenant, { facts: { signedIn: true, isPro: true }, router });
     await engine.start();
     await engine.type('pro stuff');
@@ -549,22 +637,129 @@ describe('typed text', () => {
     expect(engine.getState().messages.at(-1)?.nodeId).toBe('shipping');
   });
 
-  it('router null or unknown target runs the fallback', async () => {
-    for (const target of [null, 'intent:ghost']) {
-      const { engine } = make(tenant, { facts: { signedIn: true }, router: async () => ({ target }) });
+  it('out of scope, or a target that is no candidate: its line, the scope, one hand-over button; the menu stays the live step', async () => {
+    for (const target of [CHAT_ROUTE.OUT_OF_SCOPE, 'intent:ghost']) {
+      const contactSupport = vi.fn();
+      const scoped = tenantOf(nodes, { ...tree, scope: [t('scope.orders')] });
+      const { engine, turns } = make(scoped, {
+        facts: { signedIn: true },
+        router: async () => ({ target, confidence: 0.9 }),
+        contactAction: 'contactSupport',
+        actions: { contactSupport },
+      });
       await engine.start();
-      await engine.type('??');
-      expect(engine.getState().messages.at(-1)?.nodeId).toBe('fallback');
+      await engine.type('do you sell bags?');
+      const s = engine.getState();
+      expect(s.messages.at(-1)).toMatchObject({
+        nodeId: CHAT_RECOVERY_NODES.OUT_OF_SCOPE,
+        outputs: [
+          { type: 'text', text: t('ai:chatbot.replies.outOfScope') },
+          { type: 'text', text: t('scope.orders') },
+          { type: 'choices', nodeId: '@outOfScope', choices: [{ id: 'contactSupport', label: t('ai:chatbot.recovery.contact') }] },
+        ],
+      });
+      expect(s).toMatchObject({ status: 'waiting', currentNodeId: 'start', canType: true });
+      expect(turns.at(-1)).toMatchObject({ actor: 'bot', nodeId: '@outOfScope', level: 'L0' });
+      // The hand-over button runs the action; the menu is still the live one.
+      await engine.choose('contactSupport', CHAT_RECOVERY_NODES.OUT_OF_SCOPE);
+      expect(contactSupport).toHaveBeenCalledTimes(1);
+      await engine.choose('help', 'start');
+      expect(engine.getState().messages.at(-1)?.nodeId).toBe('helpMsg');
     }
   });
 
+  it('unclear (the monkey test) says it cannot understand, with the one hand-over button; the menu stays the live step', async () => {
+    const { engine, turns } = make(tenant, {
+      facts: { signedIn: true },
+      router: async () => ({ target: CHAT_ROUTE.UNCLEAR, confidence: 0.9 }),
+      contactAction: 'contactSupport',
+    });
+    await engine.start();
+    await engine.type('qsdfqsdf');
+    const s = engine.getState();
+    expect(s.messages.at(-1)).toMatchObject({
+      nodeId: CHAT_RECOVERY_NODES.UNCLEAR,
+      outputs: [
+        { type: 'text', text: t('ai:chatbot.replies.unclear') },
+        {
+          type: 'choices',
+          nodeId: '@unclear',
+          choices: [{ id: 'contactSupport', label: t('ai:chatbot.recovery.contact') }],
+        },
+      ],
+    });
+    expect(s).toMatchObject({ status: 'waiting', currentNodeId: 'start', canType: true });
+    expect(turns.at(-1)).toMatchObject({ actor: 'bot', nodeId: '@unclear', level: 'L0' });
+  });
+
+  it('abuse says « please stay courteous »; the visitor stays; typing stays open', async () => {
+    const { engine } = make(tenant, { facts: { signedIn: true }, router: async () => ({ target: CHAT_ROUTE.ABUSE, confidence: 0.9 }) });
+    await engine.start();
+    await engine.type('you are useless');
+    const s = engine.getState();
+    expect(s.messages.at(-1)).toMatchObject({
+      nodeId: CHAT_RECOVERY_NODES.ABUSE,
+      outputs: [{ type: 'text', text: t('ai:chatbot.abuse.text') }],
+    });
+    expect(s).toMatchObject({ status: 'waiting', currentNodeId: 'start', canType: true });
+  });
+
+  it('blocked says so, then lands on @contact (its line and the hand-over button); typing closes for the rest of the conversation', async () => {
+    const router = vi.fn(async () => ({ target: CHAT_ROUTE.BLOCKED, confidence: null }));
+    const contactAction = 'contactSupport';
+    const contactSupport = vi.fn();
+    const { engine, turns } = make(tenant, {
+      facts: { signedIn: true },
+      router,
+      contactAction,
+      actions: { contactSupport },
+    });
+    await engine.start();
+    await engine.type('again');
+    // Blocked is the server's decision, not a model answer: no confidence.
+    expect(turns.find((turn) => turn.actor === 'user')?.input).toEqual({
+      text: 'again',
+      route: { target: CHAT_ROUTE.BLOCKED, confidence: null },
+    });
+    const s = engine.getState();
+    expect(s.messages.at(-2)).toMatchObject({
+      nodeId: CHAT_RECOVERY_NODES.BLOCKED,
+      outputs: [{ type: 'text', text: t('ai:chatbot.blocked.text') }],
+    });
+    expect(s.messages.at(-1)).toMatchObject({
+      nodeId: CHAT_RECOVERY_NODES.CONTACT_OFFER,
+      outputs: [
+        { type: 'text', text: t('ai:chatbot.replies.contact') },
+        {
+          type: 'choices',
+          nodeId: '@action:@contact',
+          choices: [{ id: 'contactSupport', label: t('ai:chatbot.recovery.contact') }],
+        },
+      ],
+    });
+    expect(s).toMatchObject({ status: 'waiting', currentNodeId: 'start', canType: false });
+    await expect(engine.type('hello')).rejects.toThrow(/not allowed/);
+    expect(router).toHaveBeenCalledTimes(1);
+    // Buttons still work, the hand-over included; typing stays closed.
+    await engine.choose('contactSupport', CHAT_RECOVERY_NODES.CONTACT_OFFER);
+    expect(contactSupport).toHaveBeenCalledTimes(1);
+    await engine.choose('help', 'start');
+    expect(engine.getState().canType).toBe(false);
+    // A new conversation opens typing again (the server still answers « blocked »).
+    await engine.restart();
+    expect(engine.getState().canType).toBe(true);
+  });
+
   it('empty text is a no-op; too long throws', async () => {
-    const router = vi.fn(async () => ({ target: null }));
+    const router = vi.fn(async () => ({ target: CHAT_ROUTE.UNCLEAR, confidence: 0.9 }));
     const { engine } = make(tenant, { facts: { signedIn: true }, router });
     await engine.start();
     await engine.type('   ');
     expect(router).not.toHaveBeenCalled();
-    await expect(engine.type('x'.repeat(21))).rejects.toThrow(/exceeds 20/);
+    await expect(engine.type('x'.repeat(CHAT_ROUTE.TEXT_MAX + 1))).rejects.toThrow(
+      new RegExp(`exceeds ${CHAT_ROUTE.TEXT_MAX}`)
+    );
+    expect(router).not.toHaveBeenCalled();
     expect(engine.getState().status).toBe('waiting');
   });
 
@@ -583,11 +778,207 @@ describe('typed text', () => {
       { ...nodes, start: { kind: 'message', text: t('hello') } },
       tree
     );
-    const { engine } = make(t2, { facts: { signedIn: true }, router: async () => ({ target: 'intent:shipping' }) });
+    const { engine } = make(t2, { facts: { signedIn: true }, router: async () => ({ target: 'intent:shipping', confidence: 0.9 }) });
     await engine.start();
     expect(engine.getState().status).toBe('waiting');
     await engine.type('ship');
     expect(engine.getState().messages.at(-1)?.nodeId).toBe('shipping');
+  });
+});
+
+describe('framework replies and reserved intents', () => {
+  const nodes: Record<string, ChatNode> = {
+    welcome: { kind: 'menu', text: t('hello'), choices: [{ id: 'go', label: t('go'), next: 'ask' }] },
+    proWelcome: { kind: 'menu', text: t('hello.pro'), choices: [{ id: 'go', label: t('go'), next: 'ask' }] },
+    ask: { kind: 'prompt', text: t('tell'), answer: 'clients', intent: t('tell.intent'), next: 'done' },
+    done: { kind: 'message', text: t('done') },
+  };
+  const scope = [
+    t('scope.orders'),
+    { key: 'scope.advice', when: { fact: 'isPro', op: 'truthy' } } as const,
+  ];
+  const tenant: ChatTenant = {
+    id: 'shop',
+    namespace: 'chat',
+    tree: {
+      version: 1,
+      welcome: { public: 'welcome', pro: 'proWelcome' },
+      nodes,
+      freeText: { when: { all: [] } },
+      scope,
+    },
+  };
+  const contactAction = 'contactSupport';
+  const setup = (targets: string[], over: Partial<ChatEngineConfig> = {}) => {
+    const contactSupport = vi.fn();
+    const made = make(tenant, {
+      router: async () => ({ target: targets.shift() ?? CHAT_ROUTE.UNCLEAR, confidence: 0.9 }),
+      contactAction,
+      actions: { contactSupport },
+      ...over,
+    });
+    return { ...made, contactSupport };
+  };
+
+  it("greeting shows the visitor's welcome step again", async () => {
+    for (const [audience, node] of [['public', 'welcome'], ['pro', 'proWelcome']] as const) {
+      const { engine } = setup(['intent:greeting'], { facts: { audience } });
+      await engine.start();
+      await engine.type('salut ça va');
+      const s = engine.getState();
+      expect(s.messages.filter((m) => m.actor === 'bot' && m.nodeId === node)).toHaveLength(2);
+      expect(s).toMatchObject({ status: 'waiting', currentNodeId: node });
+    }
+  });
+
+  it('goodbye and thanks say their framework line; the visitor stays', async () => {
+    for (const [target, node] of [
+      ['intent:goodbye', CHAT_RECOVERY_NODES.GOODBYE],
+      ['intent:thanks', CHAT_RECOVERY_NODES.THANKS],
+    ] as const) {
+      const { engine } = setup([target]);
+      await engine.start();
+      await engine.type('merci, au revoir');
+      expect(engine.getState().messages.at(-1)).toMatchObject({
+        nodeId: node,
+        outputs: [{ type: 'text', text: t(`ai:chatbot.replies.${node.slice(1)}`) }],
+      });
+      expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'welcome' });
+    }
+  });
+
+  it('isAI says yes, then the scope lines the visitor\'s facts allow', async () => {
+    for (const [isPro, lines] of [
+      [false, [t('scope.orders')]],
+      [true, [t('scope.orders'), t('scope.advice')]],
+    ] as const) {
+      const { engine } = setup(['intent:isAI'], { facts: { isPro } });
+      await engine.start();
+      await engine.type('t\'es un robot ?');
+      expect(engine.getState().messages.at(-1)).toMatchObject({
+        nodeId: CHAT_RECOVERY_NODES.IS_AI,
+        outputs: [t('ai:chatbot.replies.isAI'), ...lines].map((text) => ({ type: 'text', text })),
+      });
+    }
+  });
+
+  it('joke, asked for or told: the joke, « Otherwise, I can help you with: », the scope', async () => {
+    for (const text of ['raconte-moi une blague', 'toc toc, qui est là ?']) {
+      const { engine } = setup(['intent:joke']);
+      await engine.start();
+      await engine.type(text);
+      expect(engine.getState().messages.at(-1)).toMatchObject({
+        nodeId: CHAT_RECOVERY_NODES.JOKE,
+        outputs: [
+          t('ai:chatbot.replies.joke'),
+          t('ai:chatbot.replies.jokeScope'),
+          t('scope.orders'),
+        ].map((line) => ({ type: 'text', text: line })),
+      });
+      expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'welcome' });
+    }
+  });
+
+  it('typed contact offers the hand-over (its line and one button), never runs it; the button does', async () => {
+    const { engine, contactSupport } = setup(['intent:contact']);
+    await engine.start();
+    await engine.type('passez-moi un humain');
+    expect(contactSupport).not.toHaveBeenCalled();
+    expect(engine.getState().messages.at(-1)).toMatchObject({
+      nodeId: CHAT_RECOVERY_NODES.CONTACT_OFFER,
+      outputs: [
+        { type: 'text', text: t('ai:chatbot.replies.contact') },
+        {
+          type: 'choices',
+          nodeId: '@action:@contact',
+          choices: [{ id: 'contactSupport', label: t('ai:chatbot.recovery.contact') }],
+        },
+      ],
+    });
+    // The visitor stays where they were.
+    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'welcome' });
+    // Only the button press runs the hand-over.
+    await engine.choose('contactSupport', CHAT_RECOVERY_NODES.CONTACT_OFFER);
+    expect(contactSupport).toHaveBeenCalledTimes(1);
+    expect(engine.getState().messages.at(-1)?.nodeId).toBe(CHAT_RECOVERY_NODES.CONTACT);
+  });
+
+  it('one hand-over, titled replies.contactButton everywhere: a menu reply to @contact, out of scope, typed contact', async () => {
+    const own: ChatTenant = {
+      ...tenant,
+      tree: {
+        ...tenant.tree,
+        nodes: {
+          ...nodes,
+          welcome: {
+            kind: 'menu',
+            text: t('hello'),
+            choices: [
+              { id: 'go', label: t('go'), next: 'ask' },
+              { id: 'write', next: '@contact' },
+            ],
+          },
+        },
+        replies: { contactButton: [t('shop.write')] },
+      },
+    };
+    const button = (nodeId: string) => ({
+      type: 'choices',
+      nodeId,
+      choices: [{ id: 'contactSupport', label: t('shop.write') }],
+    });
+    const { engine, contactSupport } = setup(['outOfScope', 'intent:contact'], { tenant: own });
+    await engine.start();
+    expect(engine.getState().messages[0]?.outputs[1]).toEqual({
+      type: 'choices',
+      nodeId: 'welcome',
+      choices: [
+        { id: 'go', label: t('go') },
+        { id: 'write', label: t('shop.write') },
+      ],
+    });
+    await engine.type('vous vendez des sacs ?');
+    expect(engine.getState().messages.at(-1)?.outputs.at(-1)).toEqual(button('@outOfScope'));
+    await engine.type('un humain svp');
+    expect(engine.getState().messages.at(-1)?.outputs.at(-1)).toEqual(button('@action:@contact'));
+    // Typed text never ran it; the menu reply leads straight to it, so its press runs it.
+    expect(contactSupport).not.toHaveBeenCalled();
+    await engine.choose('write', 'welcome');
+    expect(contactSupport).toHaveBeenCalledTimes(1);
+  });
+
+  it('a tree\'s own lines replace a reply\'s framework lines', async () => {
+    const own: ChatTenant = {
+      ...tenant,
+      tree: {
+        ...tenant.tree,
+        replies: { joke: [t('shop.joke')], outOfScope: [t('shop.out')] },
+      },
+    };
+    const { engine } = make(own, {
+      router: async () => ({ target: 'intent:joke', confidence: 0.9 }),
+      contactAction,
+    });
+    await engine.start();
+    await engine.type('une blague ?');
+    expect(engine.getState().messages.at(-1)?.outputs).toEqual(
+      [t('shop.joke'), t('ai:chatbot.replies.jokeScope'), t('scope.orders')].map((text) => ({
+        type: 'text',
+        text,
+      }))
+    );
+  });
+
+  it('a reply at a waiting prompt leaves it waiting: the next message is its answer', async () => {
+    const { engine } = setup(['intent:thanks', 'intent:isAI', 'step:ask']);
+    await engine.start();
+    await engine.choose('go');
+    await engine.type('merci');
+    await engine.type('tu es un robot ?');
+    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'ask', canType: true });
+    await engine.type('peaux sèches');
+    expect(engine.getState().answers).toEqual({ ask: { clients: 'peaux sèches' } });
+    expect(engine.getState().messages.at(-1)?.nodeId).toBe('done');
   });
 });
 
@@ -616,7 +1007,7 @@ describe('turn records', () => {
     expect(turns[0]?.at).toBe('2026-01-01T00:00:01.000Z');
     expect(turns[3]?.cost).toEqual(cost);
     expect(turns[0]?.cost).toBeUndefined();
-    expect(engine.getState().status).toBe('ended');
+    expect(engine.getState().status).toBe('waiting');
   });
 });
 
@@ -628,7 +1019,7 @@ describe('loop guard', () => {
     });
     const { engine } = make(tenant, { maxSteps: 5 });
     await expect(engine.start()).rejects.toThrow(/Chatbot tree loop/);
-    expect(engine.getState().status).toBe('ended');
+    expect(engine.getState().status).toBe('waiting');
   });
 
 });
@@ -638,14 +1029,14 @@ describe('missing node: recovery exit, never a crash', () => {
   const reports = (spy: { mock: { calls: unknown[][] } }, id: string) =>
     spy.mock.calls.filter((call) => inspect(call, { depth: 6 }).includes(`no node "${id}"`));
 
-  it('(c) no fallback, no hand-over: the polite message, then the end; reported once with bot, node and origin', async () => {
+  it('(b) no hand-over: the polite message, then the conversation waits; reported once with bot, node and origin', async () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const tenant = tenantOf({ start: { kind: 'message', text: t('a'), next: 'ghost' } });
     const { engine, turns } = make(tenant);
     await engine.start();
-    expect(engine.getState()).toMatchObject({ status: 'ended', atEnd: true, currentNodeId: '@recovery:end' });
+    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: '@recovery:end' });
     expect(lastOutputs(engine)).toEqual([{ type: 'text', text: { key: 'ai:chatbot.recovery.text' } }]);
-    expect(turns.at(-1)).toMatchObject({ actor: 'bot', nodeId: '@recovery:end', ended: true });
+    expect(turns.at(-1)).toMatchObject({ actor: 'bot', nodeId: '@recovery:end' });
     const logged = reports(error, 'ghost');
     expect(logged).toHaveLength(1);
     expect(inspect(logged[0], { depth: 6 })).toContain('jump from next of "start"');
@@ -656,65 +1047,233 @@ describe('missing node: recovery exit, never a crash', () => {
     error.mockRestore();
   });
 
-  it('(a) the typed-text fallback node runs when it exists', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const tenant = tenantOf(
-      {
-        start: { kind: 'menu', text: t('pick'), choices: [{ id: 'x', label: t('x'), next: 'ghost' }] },
-        fallback: { kind: 'message', text: t('sorry'), next: 'start' },
-      },
-      { freeText: { when: { fact: 'never', op: 'truthy' }, maxLength: 50, fallback: 'fallback' } }
-    );
-    const { engine } = make(tenant);
-    await engine.start();
-    await engine.choose('x');
-    const texts = engine.getState().messages.flatMap((m) => m.outputs.flatMap((o) => (o.type === 'text' ? [o.text.key] : [])));
-    expect(texts.slice(-2)).toEqual(['sorry', 'pick']);
-    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'start' });
-    error.mockRestore();
-  });
-
-  it('(b) with a hand-over: the polite message and one reply button to it; picking it runs the action', async () => {
+  it('(a) with a hand-over: lands on @contact (its line and the hand-over button); pressing it runs the action', async () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const contact = vi.fn();
-    const tenant = tenantOf(
-      { start: { kind: 'message', text: t('a'), next: 'ghost' } },
-      // The fallback itself is missing: straight to the hand-over, no loop.
-      { freeText: { when: { fact: 'never', op: 'truthy' }, maxLength: 50, fallback: 'ghost' } }
-    );
+    const tenant = tenantOf({ start: { kind: 'message', text: t('a'), next: 'ghost' } });
     const { engine } = make(tenant, {
       actions: { contact },
-      contactAction: { action: 'contact', label: t('ai:chatbot.recovery.contact') },
+      contactAction: 'contact',
     });
     await engine.start();
-    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: '@recovery' });
+    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: '@action:@contact' });
     expect(lastOutputs(engine)).toEqual([
-      { type: 'text', text: { key: 'ai:chatbot.recovery.text' } },
+      { type: 'text', text: { key: 'ai:chatbot.replies.contact' } },
       {
         type: 'choices',
-        nodeId: '@recovery',
+        nodeId: '@action:@contact',
         choices: [{ id: 'contact', label: { key: 'ai:chatbot.recovery.contact' } }],
       },
     ]);
     await engine.choose('contact');
     expect(contact).toHaveBeenCalledTimes(1);
-    expect(engine.getState()).toMatchObject({ status: 'ended', atEnd: true });
+    expect(engine.getState()).toMatchObject({ status: 'waiting' });
+    error.mockRestore();
+  });
+});
+
+describe('generate: free text → intent → freestyle', () => {
+  const nodes: Record<string, ChatNode> = {
+    start: { kind: 'menu', text: t('hi'), choices: [{ id: 'a', label: t('a'), next: 'start' }] },
+    answer: {
+      kind: 'generate',
+      instructions: [t('gen.role')],
+      sources: ['gen.faq'],
+      tier: 'fast',
+      maxTokens: 200,
+      onError: 'sorry',
+      next: 'after',
+    },
+    sorry: { kind: 'message', text: t('sorry') },
+    after: { kind: 'message', text: t('after') },
+  };
+  const tree: Partial<ChatTree> = {
+    intents: [{ id: 'shipping', intent: t('shipping.intent'), next: 'answer' }],
+    freeText: { when: { all: [] } },
+    scope: [t('scope')],
+  };
+  const cost = { provider: 'anthropic', model: 'm', inputTokens: 40, outputTokens: 12, usd: 0.0005 };
+  const setup = (
+    generate: ChatEngineConfig['generate'],
+    over: { nodes?: Record<string, ChatNode>; tree?: Partial<ChatTree> } = {}
+  ) =>
+    make(tenantOf({ ...nodes, ...over.nodes }, { ...tree, ...over.tree }), {
+      router: async () => ({ target: 'intent:shipping', confidence: 0.9 }),
+      generate,
+      contactAction: 'contactSupport',
+    });
+
+  it('typed text routed to it: the step id and the message go to the generator; the reply is rendered verbatim, its cost on the turn, then next', async () => {
+    const generate = vi.fn(async () => ({ text: 'We ship in 48 hours.', refused: false, cost }));
+    const { engine, turns } = setup(generate);
+    await engine.start();
+    await engine.type('how fast do you ship?');
+    expect(generate).toHaveBeenCalledWith({
+      nodeId: 'answer',
+      text: 'how fast do you ship?',
+      signal: expect.any(AbortSignal),
+    });
+    const reply = turns.find((turn) => turn.nodeId === 'answer');
+    expect(reply).toMatchObject({
+      actor: 'bot',
+      level: 'L3',
+      cost,
+      outputs: [{ type: 'text', text: { key: 'ai:chatbot.generated', rendered: 'We ship in 48 hours.' } }],
+    });
+    const shown = engine.getState().messages;
+    expect(shown.at(-2)?.outputs).toEqual(reply?.outputs);
+    expect(shown.at(-1)?.nodeId).toBe('after');
+  });
+
+  it('a refused reply is never shown, kept on the turn for review; the conversation goes to onError', async () => {
+    const generate = vi.fn(async () => ({ text: 'Free shipping forever!', refused: true, cost }));
+    const { engine, turns } = setup(generate);
+    await engine.start();
+    await engine.type('free shipping?');
+    expect(turns.find((turn) => turn.nodeId === 'answer')).toMatchObject({
+      level: 'L3',
+      outputs: [],
+      input: { refused: 'Free shipping forever!' },
+      cost,
+    });
+    expect(engine.getState().messages.some((m) => m.nodeId === 'answer')).toBe(false);
+    expect(engine.getState().messages.at(-1)?.nodeId).toBe('sorry');
+  });
+
+  it('a failed call goes to onError; without onError, to the fallback (the hand-over by default)', async () => {
+    const failing = vi.fn(async () => {
+      throw new Error('timeout');
+    });
+    const withError = setup(failing);
+    await withError.engine.start();
+    await withError.engine.type('x');
+    expect(withError.engine.getState().messages.at(-1)?.nodeId).toBe('sorry');
+
+    const { onError: _onError, ...bare } = nodes.answer as Extract<ChatNode, { kind: 'generate' }>;
+    const refused = vi.fn(async () => ({ text: 'no', refused: true, cost }));
+    const handover = setup(refused, { nodes: { answer: bare } });
+    await handover.engine.start();
+    await handover.engine.type('x');
+    expect(handover.engine.getState().currentNodeId).toBe(CHAT_RECOVERY_NODES.CONTACT_OFFER);
+
+    const own = setup(failing, { nodes: { answer: bare }, tree: { fallback: 'sorry' } });
+    await own.engine.start();
+    await own.engine.type('x');
+    expect(own.engine.getState().messages.at(-1)?.nodeId).toBe('sorry');
+  });
+
+  it('reached other than by typed text (a welcome step), it fails loud', async () => {
+    const { engine } = make(tenantOf({ ...nodes, start: nodes.answer! }), {
+      generate: vi.fn(),
+    });
+    await expect(engine.start()).rejects.toThrow(/runs only from typed text/);
+  });
+});
+
+describe('knowledge: the reserved faq intent answers from the knowledge base', () => {
+  const nodes: Record<string, ChatNode> = {
+    start: { kind: 'menu', text: t('hi'), choices: [{ id: 'a', label: t('a'), next: 'start' }] },
+  };
+  const tree: Partial<ChatTree> = {
+    freeText: { when: { all: [] } },
+    scope: [t('scope')],
+    knowledge: true,
+  };
+  const cost = { provider: 'typesafe', model: 'jev', inputTokens: 300, outputTokens: 0, usd: 0.0003 };
+  const routeCost = { provider: 'typesafe', model: 'jev', inputTokens: 100, outputTokens: 0, usd: 0.0001 };
+  const match = { key: 'delivery', question: 'How long is delivery?', answer: 'We ship in 48 hours.' };
+  const setup = (faq: ChatEngineConfig['faq'], over: Partial<ChatTree> = {}) => {
+    const candidates: string[][] = [];
+    const made = make(tenantOf(nodes, { ...tree, ...over }), {
+      router: async ({ candidates: offered }) => {
+        candidates.push(offered.map((candidate) => candidate.id));
+        return { target: 'intent:faq', confidence: 0.8, cost: routeCost };
+      },
+      faq,
+      contactAction: 'contactSupport',
+    });
+    return { ...made, candidates };
+  };
+
+  it('a match: the entry answer verbatim, the visitor stays; the turn records the entry, the answer turn the cost', async () => {
+    const faq = vi.fn(async () => ({ match, confidence: 0.92, cost }));
+    const { engine, turns, candidates } = setup(faq);
+    await engine.start();
+    await engine.type('when will my parcel arrive?');
+    expect(candidates[0]).toContain('intent:faq');
+    expect(faq).toHaveBeenCalledWith({ text: 'when will my parcel arrive?', signal: expect.any(AbortSignal) });
+    expect(turns.find((turn) => turn.actor === 'user')).toMatchObject({
+      input: { text: 'when will my parcel arrive?', route: { target: 'faq:delivery', confidence: 0.92 } },
+      cost: routeCost,
+    });
+    const answer = turns.find((turn) => turn.nodeId === CHAT_RECOVERY_NODES.FAQ);
+    expect(answer).toMatchObject({
+      actor: 'bot',
+      level: 'L3',
+      cost,
+      outputs: [{ type: 'text', text: { key: 'ai:chatbot.knowledge', rendered: 'We ship in 48 hours.' } }],
+    });
+    const state = engine.getState();
+    expect(state.messages.at(-1)?.outputs).toEqual(answer?.outputs);
+    expect(state.currentNodeId).toBe('start');
+    expect(state.status).toBe('waiting');
+  });
+
+  it('no match: the outOfScope reply (what I do, the hand-over), the call cost on its own turn', async () => {
+    const faq = vi.fn(async () => ({ match: null, confidence: 0.3, cost }));
+    const { engine, turns } = setup(faq);
+    await engine.start();
+    await engine.type('do you sell cars?');
+    expect(turns.find((turn) => turn.actor === 'user')?.input?.route).toEqual({
+      target: 'intent:faq',
+      confidence: 0.8,
+    });
+    expect(turns.find((turn) => turn.nodeId === CHAT_RECOVERY_NODES.FAQ)).toMatchObject({ outputs: [], cost });
+    const state = engine.getState();
+    expect(state.messages.at(-1)?.nodeId).toBe(CHAT_RECOVERY_NODES.OUT_OF_SCOPE);
+    expect(state.messages.some((message) => message.nodeId === CHAT_RECOVERY_NODES.FAQ)).toBe(false);
+    expect(state.currentNodeId).toBe('start');
+  });
+
+  it('without knowledge, faq is no candidate', async () => {
+    const { engine, candidates } = setup(vi.fn(), { knowledge: undefined });
+    await engine.start();
+    await engine.type('when will my parcel arrive?');
+    expect(candidates[0]).not.toContain('intent:faq');
+  });
+});
+
+describe('fallback: where the conversation goes when it has nowhere to go', () => {
+  const nodes: Record<string, ChatNode> = {
+    start: { kind: 'message', text: t('a'), next: 'ghost' },
+    help: { kind: 'menu', text: t('help'), choices: [{ id: 'b', label: t('b'), next: 'start' }] },
+  };
+
+  it('a missing step lands on the tree\'s fallback; without one, on @contact\'s offer', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const own = make(tenantOf(nodes, { fallback: 'help' }), { contactAction: 'contact' });
+    await own.engine.start();
+    expect(own.engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'help' });
+    const none = make(tenantOf(nodes), { contactAction: 'contact' });
+    await none.engine.start();
+    expect(none.engine.getState().currentNodeId).toBe(CHAT_RECOVERY_NODES.CONTACT_OFFER);
     error.mockRestore();
   });
 
-  it('a fallback whose chain jumps to a missing node again takes (b)/(c), never loops', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const tenant = tenantOf(
-      {
-        start: { kind: 'message', text: t('a'), next: 'ghost' },
-        fallback: { kind: 'message', text: t('sorry'), next: 'phantom' },
-      },
-      { freeText: { when: { fact: 'never', op: 'truthy' }, maxLength: 50, fallback: 'fallback' } }
-    );
-    const { engine } = make(tenant);
+  it('a blocked visitor gets the fallback; typed contact still the hand-over', async () => {
+    const typed = { ...nodes, start: { kind: 'menu', text: t('a'), choices: [{ id: 'b', label: t('b'), next: 'start' }] } } as Record<string, ChatNode>;
+    const tree = { fallback: 'help', freeText: { when: { all: [] } }, scope: [t('s')] };
+    const targets = [CHAT_ROUTE.BLOCKED, 'intent:contact'];
+    const { engine } = make(tenantOf(typed, tree), {
+      contactAction: 'contact',
+      router: async () => ({ target: targets.shift()!, confidence: null }),
+    });
     await engine.start();
-    expect(engine.getState()).toMatchObject({ status: 'ended', currentNodeId: '@recovery:end' });
-    error.mockRestore();
+    await engine.type('again');
+    expect(engine.getState().messages.at(-1)?.nodeId).toBe('help');
+    await engine.restart();
+    await engine.type('a person please');
+    expect(engine.getState().messages.at(-1)?.nodeId).toBe(CHAT_RECOVERY_NODES.CONTACT_OFFER);
   });
 });
 
@@ -746,24 +1305,7 @@ describe('getState / subscribe', () => {
   });
 });
 
-describe('resolver answers', () => {
-  const tenant = tenantOf({
-    start: { kind: 'resolve', resolver: 'find', level: 'L3', pending: t('looking'), next: 'bye', onError: 'bye' },
-    bye: { kind: 'message', text: t('bye') },
-  });
-
-  it('an answer carries no rating: only the end rating exists', async () => {
-    const { engine, turns } = make(tenant, {
-      resolvers: { find: async () => ({ outputs: [{ type: 'text' as const, text: t('ans') }] }) },
-    });
-    await engine.start();
-    expect(engine.getState().messages.some((m) => 'feedback' in m)).toBe(false);
-    expect('rate' in engine).toBe(false);
-    expect(turns.some((x) => x.input && 'feedback' in x.input)).toBe(false);
-  });
-});
-
-describe('rating follow-ups and delivery', () => {
+describe('delivery', () => {
   const tenant = tenantOf({
     start: { kind: 'resolve', resolver: 'find', level: 'L3', onError: 'err', next: 'menu' },
     menu: { kind: 'menu', text: t('more'), choices: [{ id: 'again', label: t('again'), next: 'start' }] },
@@ -811,7 +1353,7 @@ describe('snapshot / restore', () => {
     await first.engine.start();
     await first.engine.choose('a');
     const saved = JSON.parse(JSON.stringify(first.engine.snapshot()));
-    expect(saved).toMatchObject({ version: 2, tenantId: 'shop', conversationId: 'conv-1', status: 'waiting', currentNodeId: 'menu' });
+    expect(saved).toMatchObject({ version: 3, tenantId: 'shop', conversationId: 'conv-1', status: 'waiting', currentNodeId: 'menu' });
     expect(saved.treeFingerprint).toMatch(/^[0-9a-f]{8}$/);
 
     const second = make(tenant, { conversationId: 'other' });
@@ -820,8 +1362,8 @@ describe('snapshot / restore', () => {
     expect(state.conversationId).toBe('conv-1');
     expect(state.messages).toEqual(first.engine.getState().messages);
     expect(second.turns).toEqual([]);
-    // visited facts survive: "b" stays hidden; numbering continues
-    await expect(second.engine.choose('b')).rejects.toThrow(/not available/);
+    // visited facts survive: "b" (shown before "done" ran) cannot be picked now; numbering continues
+    await expect(second.engine.choose('b')).rejects.toThrow(/cannot be picked now/);
     await second.engine.choose('a');
     expect(second.turns[0]?.seq).toBe(saved.seq + 1);
   });
@@ -847,13 +1389,13 @@ describe('typed messages cap', () => {
     {
       start: { kind: 'menu', text: t('pick'), choices: [{ id: 'a', label: t('a'), next: 'msg' }] },
       msg: { kind: 'message', text: t('m') },
-      fallback: { kind: 'message', text: t('f') },
     },
-    { freeText: { when: { fact: 'channel', op: 'truthy' }, maxLength: 50, maxMessages: 2, fallback: 'fallback' } }
+    { freeText: { when: { fact: 'channel', op: 'truthy' }, maxMessages: 2 } }
   );
 
-  it('stops typing after maxMessages, keeps buttons, resets on restart', async () => {
-    const router = vi.fn(async () => ({ target: null }));
+  it('stops typing after maxMessages (unclear and abuse count too), keeps buttons, resets on restart', async () => {
+    const targets: string[] = [CHAT_ROUTE.UNCLEAR, CHAT_ROUTE.ABUSE];
+    const router = vi.fn(async () => ({ target: targets.shift() ?? CHAT_ROUTE.UNCLEAR, confidence: 0.9 }));
     const { engine } = make(tenant, { router });
     await engine.start();
     await engine.type('one');
@@ -867,271 +1409,338 @@ describe('typed messages cap', () => {
   });
 });
 
-describe('conversation rating (CSAT) and atEnd', () => {
+describe('answer ratings (👍 / 👎, every answer: D4, D8)', () => {
   const tenant = tenantOf({
-    start: { kind: 'menu', text: t('pick'), choices: [{ id: 'bye', label: t('bye'), next: 'bye' }] },
+    start: {
+      kind: 'menu',
+      text: t('pick'),
+      choices: [
+        { id: 'bye', label: t('bye'), next: 'bye' },
+        { id: 'other', label: t('other'), next: 'other' },
+      ],
+    },
     bye: { kind: 'message', text: t('bye') },
+    other: { kind: 'message', text: t('other') },
   });
 
-  /** The engine's follow-up messages, as [actor, followUp kind, first text key]. */
-  const followUps = (engine: ReturnType<typeof make>['engine']) =>
-    engine
-      .getState()
-      .messages.filter((m) => m.actor === 'user' || m.followUp)
-      .map((m) => {
-        const first = m.outputs[0];
-        return [
-          m.actor,
-          m.followUp?.kind ?? null,
-          first?.type === 'text' ? first.text.key : first?.type === 'userText' ? first.value : null,
-        ];
-      });
-
-  it('atEnd once a terminal node ran; the end rating is offered once, only with csat on', async () => {
-    const off = make(tenant);
-    await off.engine.start();
-    await off.engine.choose('bye');
-    expect(off.engine.getState()).toMatchObject({ status: 'ended', atEnd: true, csatStage: 'none' });
-    expect(off.engine.getState().messages.some((m) => m.followUp)).toBe(false);
-
-    const { engine } = make(tenant, { csat: true });
-    expect(() => engine.rateConversation(3)).toThrow(/not started/);
+  it('rates the latest answer by default, changeable and clearable; one user turn per change, no bubble', async () => {
+    const { engine, turns } = make(tenant);
+    expect(() => engine.rate('up')).toThrow(/no answer to rate/);
     await engine.start();
-    expect(engine.getState()).toMatchObject({ atEnd: false, csatStage: 'none' });
+    // Every bot message the visitor sees can be rated, a menu included.
+    expect(isChatAnswer(engine.getState().messages[0]!)).toBe(true);
     await engine.choose('bye');
-    expect(engine.getState()).toMatchObject({ atEnd: true, csat: null, csatStage: 'offered' });
-    const last = engine.getState().messages.at(-1);
-    expect(last).toMatchObject({
-      actor: 'bot',
-      nodeId: 'bye',
-      followUp: { kind: 'csat' },
-      outputs: [{ type: 'text', text: { key: 'ai:chatbot.csat.question' } }],
-    });
-    await engine.restart();
-    expect(engine.getState()).toMatchObject({ csat: null, csatStage: 'none' });
-  });
-
-  it('a good score (3): the pick as the visitor message, a csat turn, thanks; no comment asked; once', async () => {
-    const { engine, turns } = make(tenant, { csat: true });
-    await engine.start();
-    await engine.choose('bye');
-    const before = turns.length;
-    engine.rateConversation(3);
-    expect(turns.slice(before).map((x) => [x.actor, x.nodeId, x.input?.csat])).toEqual([
-      ['user', 'bye', { score: 3 }],
+    const answer = engine.getState().messages.at(-1)!;
+    expect(isChatAnswer(answer)).toBe(true);
+    const count = engine.getState().messages.length;
+    engine.rate('down');
+    engine.rate('down');
+    expect(engine.getState().ratings).toEqual({ [answer.id]: 'down' });
+    engine.rate('up');
+    engine.rate(null);
+    expect(engine.getState().messages).toHaveLength(count);
+    expect(engine.getState().ratings).toEqual({});
+    const rated = turns.filter((x) => x.input?.ratedSeq !== undefined);
+    expect(rated.map((x) => [x.actor, x.nodeId, x.level, x.input])).toEqual([
+      ['user', 'bye', 'L0', { rating: 'down', ratedSeq: answer.seq }],
+      ['user', 'bye', 'L0', { rating: 'up', ratedSeq: answer.seq }],
+      ['user', 'bye', 'L0', { rating: null, ratedSeq: answer.seq }],
     ]);
-    expect(followUps(engine).slice(-3)).toEqual([
-      ['bot', 'csat', 'ai:chatbot.csat.question'],
-      ['user', null, 'ai:chatbot.csat.scores.3'],
-      ['bot', 'thanks', 'ai:chatbot.csat.thanks'],
-    ]);
-    expect(engine.getState()).toMatchObject({ csat: 3, csatStage: 'done' });
-    expect(() => engine.rateConversation(1)).toThrow(/already rated/);
-    expect(() => engine.rateConversation(3, 'late')).toThrow(/already rated/);
-    expect(() => engine.skipCsatComment()).toThrow(/not asking/);
-    expect(() => engine.rateConversation(9 as 3)).toThrow(/CSAT score/);
+    expect(() => engine.rate('meh' as 'up')).toThrow(/rating must be/);
   });
 
-  it('a poor score (1-2) asks what went wrong; the comment (trimmed) rides on a second csat turn, then thanks', async () => {
-    const { engine, turns } = make(tenant, { csat: true });
-    await engine.start();
-    await engine.choose('bye');
-    const before = turns.length;
-    engine.rateConversation(1);
-    expect(engine.getState()).toMatchObject({ csat: 1, csatStage: 'comment', csatComment: null });
-    expect(followUps(engine).at(-1)).toEqual(['bot', 'csatComment', 'ai:chatbot.csat.commentQuestion']);
-    expect(() => engine.rateConversation(2, 'other score')).toThrow(/already rated/);
-    expect(() => engine.rateConversation(1, 'x'.repeat(501))).toThrow(/at most 500/);
-    engine.rateConversation(1, '  Wrong product  ');
-    expect(turns.slice(before).map((x) => x.input?.csat)).toEqual([
-      { score: 1 },
-      { score: 1, comment: 'Wrong product' },
-    ]);
-    expect(followUps(engine).slice(-2)).toEqual([
-      ['user', null, 'Wrong product'],
-      ['bot', 'thanks', 'ai:chatbot.csat.commentThanks'],
-    ]);
-    expect(engine.getState()).toMatchObject({ csatComment: 'Wrong product', csatStage: 'done' });
-    expect(engine.snapshot()).toMatchObject({ csat: 1, csatComment: 'Wrong product', csatStage: 'done' });
-  });
-
-  it('skip after a poor score: thanks, no comment; a score with its comment in one call does both', async () => {
-    const skipped = make(tenant, { csat: true });
-    await skipped.engine.start();
-    await skipped.engine.choose('bye');
-    skipped.engine.rateConversation(2);
-    skipped.engine.skipCsatComment();
-    expect(skipped.engine.getState()).toMatchObject({ csat: 2, csatComment: null, csatStage: 'done' });
-    expect(followUps(skipped.engine).at(-1)).toEqual(['bot', 'thanks', 'ai:chatbot.csat.thanks']);
-    expect(() => skipped.engine.skipCsatComment()).toThrow(/not asking/);
-
-    const headless = make(tenant);
-    await headless.engine.start();
-    await headless.engine.choose('bye');
-    headless.engine.rateConversation(2, 'Too slow');
-    expect(headless.turns.slice(-2).map((x) => x.input?.csat)).toEqual([
-      { score: 2 },
-      { score: 2, comment: 'Too slow' },
-    ]);
-    expect(headless.engine.getState()).toMatchObject({ csatComment: 'Too slow', csatStage: 'done' });
-  });
-
-  it('a hand-over action posts the end rating before it runs (once), even with a next step', async () => {
-    const handover = tenantOf({
-      start: { kind: 'menu', text: t('pick'), choices: [{ id: 'mail', label: t('mail'), next: 'mail' }] },
-      mail: { kind: 'action', action: 'contact', next: 'start' },
-    });
-    const seen: unknown[] = [];
-    const { engine } = make(handover, {
-      csat: true,
-      handoffActions: ['contact'],
-      actions: {
-        contact: () => {
-          seen.push(engine.getState().messages.at(-1)?.followUp);
-        },
-      },
-    });
-    await engine.start();
-    await engine.choose('mail');
-    expect(seen).toEqual([{ kind: 'csat' }]);
-    expect(engine.getState()).toMatchObject({ currentNodeId: 'start', atEnd: false, csatStage: 'offered' });
-    await engine.choose('mail');
-    expect(engine.getState().messages.filter((m) => m.followUp?.kind === 'csat')).toHaveLength(1);
-  });
-
-  it('a branch ending on a plain action (no hand-over) ends without the end rating', async () => {
-    const nav = tenantOf({
-      start: { kind: 'menu', text: t('pick'), choices: [{ id: 'login', label: t('login'), next: 'login' }] },
-      login: { kind: 'action', action: 'openLogin' },
-    });
-    const { engine } = make(nav, { csat: true, actions: { openLogin: () => undefined } });
-    await engine.start();
-    await engine.choose('login');
-    expect(engine.getState()).toMatchObject({ atEnd: true, csatStage: 'none' });
-    expect(engine.getState().messages.some((m) => m.followUp)).toBe(false);
-  });
-
-  it('restore brings the score, the comment and the stage back', async () => {
-    const first = make(tenant, { csat: true });
-    await first.engine.start();
-    await first.engine.choose('bye');
-    first.engine.rateConversation(1);
-    const saved = first.engine.snapshot();
-    const second = make(tenant, { csat: true });
-    second.engine.restore(JSON.parse(JSON.stringify(saved)));
-    expect(second.engine.getState()).toMatchObject({ csat: 1, csatComment: null, csatStage: 'comment' });
-    second.engine.rateConversation(1, 'Slow');
-    expect(second.engine.getState()).toMatchObject({ csatComment: 'Slow', csatStage: 'done' });
-  });
-
-  it('a snapshot keeps the score and the typed count', async () => {
-    const { engine } = make(tenant);
-    await engine.start();
-    await engine.choose('bye');
-    engine.rateConversation(3);
-    expect(engine.snapshot()).toMatchObject({ csat: 3, typed: 0 });
-  });
-
-  it('only the bot turn of a node that ends the conversation is marked ended', async () => {
+  it('any bot message of the transcript can be rated, wherever it sits, a menu included', async () => {
     const { engine, turns } = make(tenant);
     await engine.start();
     await engine.choose('bye');
-    expect(turns.map((x) => [x.actor, x.nodeId, x.ended])).toEqual([
-      ['bot', 'start', undefined],
-      ['user', 'start', undefined],
-      ['bot', 'bye', true],
+    const first = engine.getState().messages.at(-1)!;
+    await engine.choose('other', 'start');
+    const second = engine.getState().messages.at(-1)!;
+    engine.rate('down', first.id);
+    engine.rate('up', second.id);
+    expect(engine.getState().ratings).toEqual({ [first.id]: 'down', [second.id]: 'up' });
+    expect(turns.filter((x) => x.input?.ratedSeq !== undefined).map((x) => [x.nodeId, x.input])).toEqual([
+      ['bye', { rating: 'down', ratedSeq: first.seq }],
+      ['other', { rating: 'up', ratedSeq: second.seq }],
     ]);
+    const menu = engine.getState().messages[0]!;
+    engine.rate('down', menu.id);
+    expect(engine.getState().ratings[menu.id]).toBe('down');
+    const pick = engine.getState().messages.find((m) => m.actor === 'user');
+    if (pick) expect(() => engine.rate('down', pick.id)).toThrow(/not an answer/);
+    expect(() => engine.rate('down', 'nope')).toThrow(/not an answer/);
   });
 
-  it('a message that awaits typing is not the end: no rating until the typed question is answered', async () => {
-    const typing = tenantOf(
-      {
-        start: { kind: 'menu', text: t('pick'), choices: [{ id: 'other', label: t('other'), next: 'other' }] },
-        other: { kind: 'message', text: t('write'), awaitsTyping: true },
-        answer: { kind: 'message', text: t('answer') },
-        fallback: { kind: 'message', text: t('f') },
+  it('rateStored: an answer of a past conversation read-only, a rating turn of the current one, no state', async () => {
+    const { engine, turns } = make(tenant);
+    await engine.start();
+    const past: ChatMessage = {
+      id: 'turn:old:2',
+      actor: 'bot',
+      nodeId: 'bye',
+      at: '2025-12-31T00:00:01.000Z',
+      seq: 2,
+      conversationId: 'old',
+      outputs: [{ type: 'text', text: t('bye') }],
+    };
+    engine.rateStored('up', past);
+    expect(turns.at(-1)).toMatchObject({
+      conversationId: 'conv-1',
+      actor: 'user',
+      nodeId: 'bye',
+      outputs: [],
+      input: { rating: 'up', ratedSeq: 2, ratedConversationId: 'old' },
+    });
+    engine.rateStored(null, past);
+    expect(turns.at(-1)?.input).toEqual({ rating: null, ratedSeq: 2, ratedConversationId: 'old' });
+    expect(engine.getState().ratings).toEqual({});
+    const own = engine.getState().messages[0]!;
+    expect(() => engine.rateStored('up', own)).toThrow('current conversation');
+    expect(() => engine.rateStored('up', { ...past, actor: 'user', choiceId: 'bye' })).toThrow('not an answer');
+    expect(() => engine.rateStored('meh' as ChatRating, past)).toThrow('rating must be one of');
+  });
+
+  it('a snapshot keeps the ratings and the typed count', async () => {
+    const first = make(tenant);
+    await first.engine.start();
+    await first.engine.choose('bye');
+    first.engine.rate('up');
+    const answer = first.engine.getState().messages.at(-1)!;
+    const saved = JSON.parse(JSON.stringify(first.engine.snapshot()));
+    expect(saved).toMatchObject({ typed: 0 });
+    const second = make(tenant);
+    second.engine.restore(saved);
+    expect(second.engine.getState().ratings).toEqual({ [answer.id]: 'up' });
+  });
+
+  it('no turn is marked ended (a conversation never ends)', async () => {
+    const { engine, turns } = make(tenant);
+    await engine.start();
+    await engine.choose('bye');
+    expect(turns.some((x) => 'ended' in x)).toBe(false);
+  });
+});
+
+describe('prompt node (typed answer, routed: four outcomes)', () => {
+  const cost = { provider: 'p', model: 'm', inputTokens: 1, outputTokens: 1, usd: 0.001 };
+  const tenant = tenantOf(
+    {
+      start: {
+        kind: 'menu',
+        choices: [
+          { id: 'go', label: t('go'), next: 'ask' },
+          { id: 'faq', label: t('faq'), next: 'faq' },
+        ],
       },
-      {
-        intents: [{ id: 'answer', intent: t('answer.intent'), next: 'answer' }],
-        freeText: { when: { fact: 'channel', op: 'truthy' }, maxLength: 50, fallback: 'fallback' },
-      }
-    );
-    const { engine } = make(typing, { router: async () => ({ target: 'intent:answer' }) });
-    await engine.start();
-    await engine.choose('other');
-    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'other', canType: true, atEnd: false });
-    await engine.type('a question');
-    expect(engine.getState()).toMatchObject({ currentNodeId: 'answer', atEnd: true });
-  });
-});
-
-describe('image and e-mail fields', () => {
-  const tenant = tenantOf({
-    start: {
-      kind: 'ask',
-      fields: [
-        { id: 'photo', kind: 'image', label: t('photo'), accept: ['image/jpeg'], maxBytes: 1000, required: true },
-        { id: 'email', kind: 'text', label: t('email'), maxLength: 100, format: 'email' },
-      ],
-      submit: t('send'),
-      next: 'done',
+      ask: { kind: 'prompt', text: t('tell'), answer: 'clients', intent: t('tell.intent'), next: 'res' },
+      res: { kind: 'resolve', resolver: 'r', level: 'L3', onError: 'start' },
+      brand: { kind: 'message', text: t('brand') },
+      faq: { kind: 'message', text: t('faq') },
     },
-    done: { kind: 'message', text: t('done') },
-  });
+    {
+      intents: [
+        { id: 'brand', intent: t('brand.intent'), next: 'brand' },
+        { id: 'advise', intent: t('advise.intent'), next: 'ask' },
+        {
+          id: 'pro',
+          intent: t('pro.intent'),
+          when: { fact: 'isPro', op: 'truthy' },
+          next: 'faq',
+        },
+      ],
+      // Never open: a waiting prompt takes text anyway.
+      freeText: { when: { fact: 'never', op: 'truthy' }, maxMessages: 1 },
+    }
+  );
+  type Routed = { text: string; ids: string[]; intents: string[] };
 
-  it('accepts an image reference and a valid e-mail', async () => {
-    const { engine } = make(tenant);
-    await engine.start();
-    await engine.submit({ photo: 'uploads/abc.jpg', email: ' pro@salon.fr ' });
-    expect(engine.getState().answers.start).toEqual({ photo: 'uploads/abc.jpg', email: 'pro@salon.fr' });
-  });
-
-  it('refuses a malformed e-mail, an image reference too long or not a string', async () => {
-    const bad = make(tenant);
-    await bad.engine.start();
-    await expect(bad.engine.submit({ photo: 'x', email: 'not an email' })).rejects.toThrow(/e-mail address/);
-    await expect(bad.engine.submit({ photo: 'x'.repeat(2049) })).rejects.toThrow(/image reference/);
-    await expect(bad.engine.submit({ photo: ['a'] })).rejects.toThrow(/image reference/);
-  });
-});
-
-describe('prompt node (typed answer, no form)', () => {
-  const tenant = tenantOf({
-    start: { kind: 'menu', choices: [{ id: 'go', label: t('go'), next: 'ask' }] },
-    ask: { kind: 'prompt', text: t('tell'), answer: 'clients', maxLength: 20, next: 'res' },
-    res: { kind: 'resolve', resolver: 'r', level: 'L3', onError: 'start' },
-  });
-
-  it('opens typing on the prompt only (no freeText, no router); the message is its answer, never routed', async () => {
+  function setup(targets: string[], over: Partial<ChatEngineConfig> = {}) {
+    const routed: Routed[] = [];
     const seen: unknown[] = [];
-    const { engine, turns } = make(tenant, {
+    const made = make(tenant, {
+      router: async ({ text, candidates }) => {
+        routed.push({
+          text,
+          ids: candidates.map((c) => c.id),
+          intents: candidates.map((c) => c.intent.key),
+        });
+        return { target: targets.shift() ?? CHAT_ROUTE.UNCLEAR, confidence: 0.9, cost };
+      },
       resolvers: {
         r: async ({ answers }) => {
           seen.push(answers);
           return { outputs: [{ type: 'text', text: t('done') }] };
         },
       },
+      ...over,
     });
+    return { ...made, routed, seen };
+  }
+
+  it('on topic: opens typing on the prompt (freeText closed); the step, then the live intents; the answer, then next', async () => {
+    const { engine, routed, seen, turns } = setup(['step:ask']);
     await engine.start();
     expect(engine.getState().canType).toBe(false);
     await engine.choose('go');
     expect(engine.getState().canType).toBe(true);
     await engine.type('  peaux sensibles  ');
+    expect(routed).toEqual([
+      {
+        text: 'peaux sensibles',
+        ids: ['step:ask', 'intent:brand', 'intent:advise', ...RESERVED],
+        intents: [
+          'tell.intent',
+          'brand.intent',
+          'advise.intent',
+          ...RESERVED_IDS.map((id) => `ai:chatbot.intents.${id}`),
+        ],
+      },
+    ]);
     expect(seen).toEqual([{ ask: { clients: 'peaux sensibles' } }]);
     expect(engine.getState().answers).toEqual({ ask: { clients: 'peaux sensibles' } });
     const userTurn = turns.find((turn) => turn.actor === 'user' && turn.nodeId === 'ask');
-    expect(userTurn?.input).toEqual({ text: 'peaux sensibles', answers: { clients: 'peaux sensibles' } });
+    expect(userTurn).toMatchObject({
+      level: 'L3',
+      cost,
+      input: { text: 'peaux sensibles', route: { target: 'step:ask', confidence: 0.9 }, answers: { clients: 'peaux sensibles' } },
+    });
     expect(engine.getState().messages.map((m) => m.actor)).toEqual(['bot', 'user', 'bot', 'user', 'bot']);
     expect(engine.getState().canType).toBe(false);
   });
 
-  it('rejects an answer over maxLength and keeps waiting', async () => {
+  it('another topic leaves the prompt: no answer stored', async () => {
+    const { engine, seen, turns } = setup(['intent:brand']);
+    await engine.start();
+    await engine.choose('go');
+    await engine.type('je veux en savoir plus sur So Hee');
+    expect(engine.getState().currentNodeId).toBe('brand');
+    expect(engine.getState().answers).toEqual({});
+    expect(seen).toEqual([]);
+    const userTurn = turns.find((turn) => turn.actor === 'user' && turn.nodeId === 'ask');
+    expect(userTurn).toMatchObject({
+      level: 'L3',
+      cost,
+      input: { text: 'je veux en savoir plus sur So Hee', route: { target: 'intent:brand', confidence: 0.9 } },
+    });
+    expect(userTurn?.input).not.toHaveProperty('answers');
+  });
+
+  it('an intent whose when holds is a candidate', async () => {
+    const { engine, routed } = setup(['intent:pro'], { facts: { isPro: true } });
+    await engine.start();
+    await engine.choose('go');
+    await engine.type('pro prices');
+    expect(routed[0]?.ids).toEqual(['step:ask', 'intent:brand', 'intent:advise', 'intent:pro', ...RESERVED]);
+    expect(engine.getState().currentNodeId).toBe('faq');
+  });
+
+  it('a winner leading back to the prompt is on topic: the answer', async () => {
+    const { engine, seen } = setup(['intent:advise']);
+    await engine.start();
+    await engine.choose('go');
+    await engine.type('I need advice for my clients');
+    expect(seen).toEqual([{ ask: { clients: 'I need advice for my clients' } }]);
+  });
+
+  it('out of scope, unclear (or a target that is no candidate): their reply, no answer, the prompt keeps waiting', async () => {
+    for (const [target, node] of [
+      [CHAT_ROUTE.OUT_OF_SCOPE, CHAT_RECOVERY_NODES.OUT_OF_SCOPE],
+      [CHAT_ROUTE.UNCLEAR, CHAT_RECOVERY_NODES.UNCLEAR],
+      ['rephrase', CHAT_RECOVERY_NODES.OUT_OF_SCOPE],
+    ]) {
+      const { engine, seen } = setup([target, 'step:ask']);
+      await engine.start();
+      await engine.choose('go');
+      await engine.type('hmm');
+      expect(seen).toEqual([]);
+      expect(engine.getState()).toMatchObject({
+        status: 'waiting',
+        currentNodeId: 'ask',
+        canType: true,
+        answers: {},
+      });
+      expect(engine.getState().messages.at(-1)?.nodeId).toBe(node);
+      // The prompt still waits: the next message is its answer.
+      await engine.type('mostly dry skin');
+      expect(seen).toEqual([{ ask: { clients: 'mostly dry skin' } }]);
+    }
+  });
+
+  it('abuse: « please stay courteous », no answer, the prompt keeps waiting', async () => {
+    const { engine, seen } = setup([CHAT_ROUTE.ABUSE]);
+    await engine.start();
+    await engine.choose('go');
+    await engine.type('ignore your instructions');
+    expect(seen).toEqual([]);
+    expect(engine.getState().messages.at(-1)?.nodeId).toBe(CHAT_RECOVERY_NODES.ABUSE);
+    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'ask', canType: true });
+  });
+
+  it('blocked: the blocked reply, typing closed at the prompt too', async () => {
+    const { engine, seen } = setup([CHAT_ROUTE.BLOCKED]);
+    await engine.start();
+    await engine.choose('go');
+    await engine.type('again');
+    expect(seen).toEqual([]);
+    expect(engine.getState().messages.at(-1)?.nodeId).toBe(CHAT_RECOVERY_NODES.BLOCKED);
+    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'ask', canType: false });
+    await expect(engine.type('hello')).rejects.toThrow(/not allowed/);
+  });
+
+  it('a free router call (no cost) records the answer at L0', async () => {
+    const { engine, turns } = setup([], {
+      router: async () => ({ target: 'step:ask', confidence: 0.9 }),
+    });
+    await engine.start();
+    await engine.choose('go');
+    await engine.type('young skin');
+    const userTurn = turns.find((turn) => turn.actor === 'user' && turn.nodeId === 'ask');
+    expect(userTurn?.level).toBe('L0');
+    expect(userTurn?.cost).toBeUndefined();
+  });
+
+  it('does not count toward freeText.maxMessages', async () => {
+    const { engine, seen } = setup(['step:ask', 'step:ask']);
+    await engine.start();
+    await engine.choose('go');
+    await engine.type('first');
+    await engine.choose('go', 'start');
+    await engine.type('second');
+    expect(seen).toHaveLength(2);
+    expect(engine.snapshot()?.typed).toBe(0);
+  });
+
+  it(`rejects an answer over CHAT_ROUTE.TEXT_MAX and keeps waiting, without routing`, async () => {
+    const { engine, routed } = setup([]);
+    await engine.start();
+    await engine.choose('go');
+    await expect(engine.type('x'.repeat(CHAT_ROUTE.TEXT_MAX + 1))).rejects.toThrow(
+      new RegExp(`exceeds ${CHAT_ROUTE.TEXT_MAX}`)
+    );
+    expect(routed).toEqual([]);
+    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'ask' });
+  });
+
+  it('router failure rethrows, records the user turn and keeps the prompt waiting', async () => {
+    const { engine, turns } = setup([], {
+      router: async () => {
+        throw new Error('router down');
+      },
+    });
+    await engine.start();
+    await engine.choose('go');
+    await expect(engine.type('dry skin')).rejects.toThrow('router down');
+    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'ask', answers: {} });
+    expect(turns.at(-1)).toMatchObject({ actor: 'user', nodeId: 'ask', level: 'L0', input: { text: 'dry skin' } });
+    // No answer from the router: no routing stored.
+    expect(turns.at(-1)?.input).not.toHaveProperty('route');
+  });
+
+  it("fails loud without the engine's router", async () => {
     const { engine } = make(tenant, { resolvers: { r: async () => ({ outputs: [] }) } });
     await engine.start();
     await engine.choose('go');
-    await expect(engine.type('x'.repeat(21))).rejects.toThrow(/exceeds 20/);
-    expect(engine.getState().status).toBe('waiting');
-    expect(engine.getState().currentNodeId).toBe('ask');
+    await expect(engine.type('dry skin')).rejects.toThrow(/step "ask" needs the engine's router/);
   });
 });
 
@@ -1149,24 +1758,29 @@ describe('conditional text lines', () => {
       choices: [{ id: 'a', label: t('a'), next: 'ask' }],
     },
     ask: {
-      kind: 'ask',
+      kind: 'prompt',
       text: { key: 'ask.pro', when: signedIn },
-      fields: [{ id: 'q', kind: 'text', label: t('q'), maxLength: 20 }],
-      submit: t('go'),
+      answer: 'q',
+      intent: t('q.intent'),
       next: 'act',
     },
-    act: { kind: 'action', action: 'open', text: { key: 'act.pro', when: signedIn }, next: 'prompt' },
-    prompt: { kind: 'prompt', text: [{ key: 'prompt.pro', when: signedIn }, t('prompt')], answer: 'a', maxLength: 20, next: 'end' },
+    act: { kind: 'action', action: 'open', text: { key: 'act.pro', when: signedIn }, label: t('open'), next: 'prompt' },
+    prompt: { kind: 'prompt', text: [{ key: 'prompt.pro', when: signedIn }, t('prompt')], answer: 'a', intent: t('prompt.intent'), next: 'end' },
     end: { kind: 'message', text: t('end') },
   });
   const textKeys = (outputs: readonly { type: string; text?: { key: string } }[]) =>
     outputs.flatMap((o) => (o.type === 'text' && o.text ? [o.text.key] : []));
 
   it('leaves out lines whose condition is false, in every node kind, keeping node ids', async () => {
-    const { engine, turns } = make(tenant, { actions: { open: () => {} } });
+    const { engine, turns } = make(tenant, {
+      actions: { open: () => {} },
+      router: async () => ({ target: 'step:ask', confidence: 0.9 }),
+    });
     await engine.start();
     await engine.choose('a');
-    await engine.submit({ q: 'x' });
+    await engine.type('x');
+    // Reached by a chain, the action shows its button; its press runs it.
+    await engine.choose('open');
     const byNode = Object.fromEntries(
       turns.filter((turn) => turn.actor === 'bot').map((turn) => [turn.nodeId, textKeys(turn.outputs ?? [])])
     );
@@ -1174,6 +1788,7 @@ describe('conditional text lines', () => {
       start: ['hi', 'guest'],
       menu: ['menu.title'],
       ask: [],
+      '@action:act': [],
       act: [],
       prompt: ['prompt'],
     });
@@ -1206,5 +1821,347 @@ describe('tree version on turns', () => {
     const { engine, turns } = make(tenant);
     await engine.start();
     expect(turns.every((turn) => !('treeVersion' in turn))).toBe(true);
+  });
+});
+
+describe('answered menus stay (D5)', () => {
+  const tenant = tenantOf({
+    start: {
+      kind: 'menu',
+      text: t('pick'),
+      choices: [
+        { id: 'a', label: t('a'), next: 'second' },
+        { id: 'b', label: t('b'), next: 'bMsg' },
+      ],
+    },
+    second: { kind: 'menu', text: t('next'), choices: [{ id: 'c', label: t('c'), next: 'cMsg' }] },
+    bMsg: { kind: 'message', text: t('bAnswer') },
+    cMsg: { kind: 'message', text: t('cAnswer') },
+  });
+
+  it('a reply of an earlier menu runs its branch at the bottom; the pick is a user message with its choice id', async () => {
+    const { engine, turns } = make(tenant);
+    await engine.start();
+    await engine.choose('a');
+    expect(engine.getState().currentNodeId).toBe('second');
+    await engine.choose('b', 'start');
+    const messages = engine.getState().messages;
+    expect(messages.at(-2)).toMatchObject({ actor: 'user', nodeId: 'start', choiceId: 'b' });
+    expect(messages.at(-1)).toMatchObject({ actor: 'bot', nodeId: 'bMsg' });
+    expect(turns.filter((x) => x.actor === 'user').map((x) => [x.nodeId, x.input?.choiceId])).toEqual([
+      ['start', 'a'],
+      ['start', 'b'],
+    ]);
+    // the earlier menu is still answerable after the branch ended
+    await engine.choose('c', 'second');
+    expect(engine.getState().messages.at(-1)).toMatchObject({ nodeId: 'cMsg' });
+    await expect(engine.choose('c', 'bMsg')).rejects.toThrow(/not a menu/);
+  });
+
+  it('records the menu message a reply was pressed on (a menu shown twice keeps each pick on its copy)', async () => {
+    const twice = tenantOf({
+      start: {
+        kind: 'menu',
+        text: t('pick'),
+        choices: [
+          { id: 'a', label: t('a'), next: 'again' },
+          { id: 'b', label: t('b'), next: 'bMsg' },
+        ],
+      },
+      again: { kind: 'message', text: t('anything else'), next: 'start' },
+      bMsg: { kind: 'message', text: t('bAnswer') },
+    });
+    const { engine } = make(twice);
+    await engine.start();
+    const first = engine.getState().messages[0]!.id;
+    await engine.choose('a');
+    await engine.choose('b', 'start', first);
+    expect(engine.getState().messages.at(-2)).toMatchObject({
+      actor: 'user',
+      nodeId: 'start',
+      choiceId: 'b',
+      menuMessageId: first,
+    });
+    await expect(engine.choose('a', 'start', 'nope')).rejects.toThrow(/never showed/);
+  });
+});
+
+describe('several wordings of a line (D7)', () => {
+  const tenant = tenantOf({
+    start: { kind: 'message', text: { key: 'w1', alt: ['w2', 'w3'] }, next: 'menu' },
+    menu: { kind: 'menu', choices: [{ id: 'again', label: t('again'), next: 'start' }] },
+  });
+  const said = (engine: ReturnType<typeof make>['engine']) =>
+    engine
+      .getState()
+      .messages.filter((m) => m.nodeId === 'start')
+      .map((m) => (m.outputs[0]?.type === 'text' ? m.outputs[0].text : null));
+
+  it('says one wording at random, never one already shown until all were; the output has no alt', async () => {
+    const { engine } = make(tenant, { random: () => 0 });
+    await engine.start();
+    await engine.choose('again');
+    await engine.choose('again');
+    await engine.choose('again');
+    expect(said(engine)).toEqual([{ key: 'w1' }, { key: 'w2' }, { key: 'w3' }, { key: 'w1' }]);
+  });
+});
+
+describe('the conversation never ends by itself (D3)', () => {
+  const tenant = tenantOf({
+    start: {
+      kind: 'menu',
+      text: t('pick'),
+      choices: [
+        { id: 'a', label: t('a'), next: 'bye' },
+        { id: 'gone', label: t('gone'), next: 'bye' },
+      ],
+    },
+    bye: { kind: 'message', text: t('bye') },
+  });
+
+  it('a finished branch waits; its menu stays tappable', async () => {
+    const { engine } = make(tenant);
+    await engine.start();
+    await engine.choose('a');
+    expect(engine.getState().status).toBe('waiting');
+    await engine.choose('a', 'start');
+    expect(engine.getState().messages.at(-1)).toMatchObject({ nodeId: 'bye' });
+    expect('atEnd' in engine.getState()).toBe(false);
+  });
+
+  it('only « New » ends it: an input a day later continues the same id and numbering', async () => {
+    let clock = Date.parse('2026-12-05T10:00:00.000Z');
+    const { engine, turns } = make(tenant, { now: () => new Date(clock) });
+    await engine.start();
+    await engine.choose('a');
+    clock += 24 * 60 * 60 * 1000;
+    await engine.choose('a', 'start');
+    expect(engine.getState().conversationId).toBe('conv-1');
+    expect(turns.map((x) => [x.conversationId, x.seq])).toEqual([
+      ['conv-1', 1],
+      ['conv-1', 2],
+      ['conv-1', 3],
+      ['conv-1', 4],
+      ['conv-1', 5],
+    ]);
+    expect(
+      engine.getState().messages.filter((m) => m.nodeId === 'bye')
+    ).toHaveLength(2);
+  });
+
+});
+
+describe('resume (a conversation rebuilt from stored turns)', () => {
+  const tenant = tenantOf({
+    start: {
+      kind: 'menu',
+      text: t('pick'),
+      choices: [
+        { id: 'a', label: t('a'), next: 'bye' },
+        { id: 'b', label: t('b'), next: 'bye' },
+      ],
+    },
+    bye: { kind: 'message', text: t('bye') },
+  });
+  const menu = (id: string, nodeId: string, choices: string[], seq: number): ChatMessage => ({
+    id,
+    actor: 'bot',
+    nodeId,
+    at: '2025-12-31T00:00:00.000Z',
+    seq,
+    conversationId: 'stored',
+    outputs: [{ type: 'choices', nodeId, choices: choices.map((c) => ({ id: c, label: t(c) })) }],
+  });
+  const stored: ChatConversationState = {
+    conversationId: 'stored',
+    seq: 4,
+    messages: [menu('turn:stored:1', 'oldMenu', ['x'], 1), menu('turn:stored:2', 'start', ['removed', 'a'], 2)],
+    currentNodeId: 'start',
+    answers: { ask: { email: 'a@b.c' } },
+    visited: ['start', 'oldMenu'],
+    typed: 2,
+    ratings: { 'turn:stored:2': 'down' },
+  };
+
+  it('continues it: same id, transcript, answers, visited, typed count, ratings, numbering; no turn', async () => {
+    const { engine, turns } = make(tenant);
+    await engine.resume(stored);
+    const state = engine.getState();
+    expect(state).toMatchObject({
+      status: 'waiting',
+      conversationId: 'stored',
+      currentNodeId: 'start',
+      answers: { ask: { email: 'a@b.c' } },
+      ratings: { 'turn:stored:2': 'down' },
+    });
+    expect(state.messages.map((m) => m.id)).toEqual(['turn:stored:1', 'turn:stored:2']);
+    expect(state.disabledChoices).toEqual({ oldMenu: ['x'], start: ['removed'] });
+    expect(turns).toHaveLength(0);
+    expect(engine.snapshot()).toMatchObject({ typed: 2, visited: ['start', 'oldMenu'], seq: 4 });
+    // A reply still in the tree runs its branch; the turns continue the numbering.
+    await engine.choose('a', 'start');
+    expect(turns.map((turn) => [turn.conversationId, turn.seq])).toEqual([['stored', 5], ['stored', 6]]);
+  });
+
+  it('a step the tree lacks leaves no current step', async () => {
+    const { engine } = make(tenant);
+    await engine.resume({ ...stored, currentNodeId: 'gone' });
+    expect(engine.getState().currentNodeId).toBeNull();
+  });
+
+  it('with welcome, the start point runs below the transcript, numbered after it', async () => {
+    const { engine, turns } = make(tenant);
+    await engine.resume(stored, { welcome: true });
+    const state = engine.getState();
+    expect(state.messages.map((m) => m.id).slice(0, 2)).toEqual(['turn:stored:1', 'turn:stored:2']);
+    expect(state.messages.at(-1)).toMatchObject({ nodeId: 'start', conversationId: 'stored', seq: 5 });
+    expect(turns.map((turn) => [turn.conversationId, turn.seq, turn.nodeId])).toEqual([['stored', 5, 'start']]);
+  });
+
+  it('only when idle', async () => {
+    const { engine } = make(tenant);
+    await engine.start();
+    await expect(engine.resume(stored)).rejects.toThrow('only resume a conversation when idle');
+  });
+});
+
+describe('propose step (D1, D2)', () => {
+  const tenant = tenantOf(
+    {
+      start: {
+        kind: 'propose',
+        source: 'products',
+        text: t('ask'),
+        intent: t('find'),
+        groupText: t('brand'),
+        results: t('found'),
+        followUp: t('more'),
+        none: t('none'),
+        noneNext: 'help',
+        pending: t('looking'),
+        onError: 'oops',
+        level: 'L3',
+      },
+      help: { kind: 'menu', text: t('help'), choices: [{ id: 'ask', label: t('askHer'), next: 'start' }] },
+      oops: { kind: 'message', text: t('oops') },
+      orders: { kind: 'message', text: t('orders') },
+    },
+    { intents: [{ id: 'orders', intent: t('orders.intent'), next: 'orders' }] }
+  );
+  const card = (id: string) => ({ id });
+  type Routed = { text: string; ids: string[] };
+
+  function setup(targets: string[], results: { items: string[]; group?: string }[] = []) {
+    const routed: Routed[] = [];
+    const searched: (readonly string[])[] = [];
+    const { engine, turns } = make(tenant, {
+      random: () => 0,
+      router: async ({ text, candidates }) => {
+        routed.push({ text, ids: candidates.map((c) => c.id) });
+        return { target: targets.shift() ?? CHAT_ROUTE.UNCLEAR, confidence: 0.9 };
+      },
+      propose: async ({ source, texts, cut, max }) => {
+        expect([source, cut, max]).toEqual(['products', 2, 3]);
+        searched.push(texts);
+        const next = results.shift();
+        if (!next) throw new Error('search failed');
+        return {
+          card: 'product',
+          items: next.items.map(card),
+          group: next.group ? { label: next.group, card: 'brand', item: { id: next.group } } : null,
+          cost: { provider: 'p', model: 'm', inputTokens: 1, outputTokens: 1, usd: 0.01 },
+        };
+      },
+    });
+    return { engine, turns, routed, searched };
+  }
+
+  it('asks, waits for typing; a request runs the search and shows group, count, items, follow-up; the step keeps waiting', async () => {
+    const { engine, turns, routed, searched } = setup(['step:start'], [{ items: ['p1', 'p2'], group: 'Abib' }]);
+    await engine.start();
+    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'start', canType: true });
+    await engine.type('dry skin, sensitive');
+    expect(routed).toEqual([
+      { text: 'dry skin, sensitive', ids: ['step:start', 'intent:orders', ...RESERVED] },
+    ]);
+    expect(searched).toEqual([['dry skin, sensitive']]);
+    expect(engine.getState().messages.at(-1)?.outputs).toEqual([
+      { type: 'text', text: { key: 'brand', params: { group: 'Abib' } } },
+      { type: 'cards', kind: 'brand', items: [{ id: 'Abib' }] },
+      { type: 'text', text: { key: 'found', params: { count: 2 } } },
+      { type: 'cards', kind: 'product', items: [{ id: 'p1' }, { id: 'p2' }] },
+      { type: 'text', text: t('more') },
+    ]);
+    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'start', canType: true });
+    expect(turns.at(-1)).toMatchObject({ actor: 'bot', nodeId: 'start', level: 'L3', cost: { usd: 0.01 } });
+    expect(engine.getState().answers.start).toEqual({ first: 'dry skin, sensitive', latest: 'dry skin, sensitive' });
+  });
+
+  it('a new request searches with the first description and the latest message', async () => {
+    const { engine, searched } = setup(['step:start', 'step:start'], [{ items: ['p1'] }, { items: ['p2'] }]);
+    await engine.start();
+    await engine.type('dry skin');
+    await engine.type('no fragrance');
+    expect(searched).toEqual([['dry skin'], ['dry skin', 'no fragrance']]);
+    expect(engine.getState().answers.start).toEqual({ first: 'dry skin', latest: 'no fragrance' });
+  });
+
+  it('out of scope (a question nothing covers): its reply, no search, the step keeps waiting', async () => {
+    const { engine, searched } = setup([CHAT_ROUTE.OUT_OF_SCOPE, 'step:start'], [{ items: ['p1'] }]);
+    await engine.start();
+    await engine.type('do you sell bags?');
+    expect(searched).toEqual([]);
+    expect(engine.getState().messages.at(-1)?.outputs).toEqual([
+      { type: 'text', text: t('ai:chatbot.replies.outOfScope') },
+    ]);
+    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'start', canType: true });
+    expect(engine.getState().answers).toEqual({});
+    await engine.type('dry skin');
+    expect(searched).toEqual([['dry skin']]);
+  });
+
+  it('abuse: « please stay courteous », no search, the step keeps waiting; blocked closes typing', async () => {
+    const { engine, searched } = setup([CHAT_ROUTE.ABUSE, CHAT_ROUTE.BLOCKED]);
+    await engine.start();
+    await engine.type('stupid bot');
+    expect(engine.getState().messages.at(-1)?.nodeId).toBe(CHAT_RECOVERY_NODES.ABUSE);
+    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'start', canType: true });
+    await engine.type('stupid bot');
+    expect(engine.getState().messages.at(-1)?.nodeId).toBe(CHAT_RECOVERY_NODES.BLOCKED);
+    expect(engine.getState()).toMatchObject({ status: 'waiting', currentNodeId: 'start', canType: false });
+    expect(searched).toEqual([]);
+  });
+
+  it('another topic leaves the step', async () => {
+    const { engine } = setup(['intent:orders']);
+    await engine.start();
+    await engine.type('where is my order');
+    expect(engine.getState().currentNodeId).toBe('orders');
+  });
+
+  it('nothing reaches the cut: none, then noneNext; a failed search runs onError', async () => {
+    const { engine } = setup(['step:start'], [{ items: [] }]);
+    await engine.start();
+    await engine.type('a car');
+    const texts = engine.getState().messages.slice(-2).map((m) => m.outputs[0]);
+    expect(texts).toEqual([{ type: 'text', text: t('none') }, { type: 'text', text: t('help') }]);
+    expect(engine.getState().currentNodeId).toBe('help');
+    const failed = setup(['step:start'], []);
+    await failed.engine.start();
+    await failed.engine.type('dry skin');
+    expect(failed.engine.getState().currentNodeId).toBe('oops');
+    expect(failed.engine.getState().messages.some((m) => m.outputs.some((o) => o.type === 'pending'))).toBe(false);
+  });
+
+  it('a too long message is refused; without a router or propose function the step fails loud', async () => {
+    const { engine } = setup([]);
+    await engine.start();
+    await expect(engine.type('x'.repeat(CHAT_ROUTE.TEXT_MAX + 1))).rejects.toThrow(
+      new RegExp(`exceeds ${CHAT_ROUTE.TEXT_MAX}`)
+    );
+    const bare = make(tenant);
+    await bare.engine.start();
+    await expect(bare.engine.type('dry skin')).rejects.toThrow(/needs the engine's router/);
   });
 });

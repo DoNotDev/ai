@@ -70,5 +70,8 @@ export function translateChatIssue(
   // A problem of one audience's cut tree says which audience.
   return issue.audience === undefined
     ? text
-    : t('chatbotEditor.issueAudience', { audience: issue.audience, issue: text });
+    : t('chatbotEditor.issueAudience', {
+        audience: t(`chatbotEntities.options.audience.${issue.audience}`),
+        issue: text,
+      });
 }

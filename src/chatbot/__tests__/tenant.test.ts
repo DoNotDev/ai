@@ -9,13 +9,13 @@ const base: ChatTenant = {
   config: { tone: 'warm', limit: 3 },
   tree: {
     version: 1,
-    roots: [{ node: 'a' }],
+    welcome: { public: 'a' },
     nodes: {
       a: { kind: 'message', text: { key: 'a' }, next: 'b' },
       b: { kind: 'message', text: { key: 'b' } },
     },
     intents: [{ id: 'i', intent: { key: 'i' }, next: 'b' }],
-    freeText: { when: { fact: 'signedIn', op: 'truthy' }, maxLength: 100, fallback: 'b' },
+    freeText: { when: { fact: 'signedIn', op: 'truthy' } },
   },
 };
 
@@ -41,23 +41,23 @@ describe('mergeTenant', () => {
     expect(base.config).toEqual({ tone: 'warm', limit: 3 });
   });
 
-  it('replaces roots and intents when given, keeps them otherwise', () => {
+  it('replaces the welcome and intents when given, keeps them otherwise', () => {
     const kept = mergeTenant(base, { id: 'x' });
-    expect(kept.tree.roots).toEqual(base.tree.roots);
+    expect(kept.tree.welcome).toEqual(base.tree.welcome);
     expect(kept.tree.intents).toEqual(base.tree.intents);
     const replaced = mergeTenant(base, {
       id: 'x',
-      roots: [{ node: 'b' }],
+      welcome: { public: 'b' },
       intents: [],
     });
-    expect(replaced.tree.roots).toEqual([{ node: 'b' }]);
+    expect(replaced.tree.welcome).toEqual({ public: 'b' });
     expect(replaced.tree.intents).toEqual([]);
   });
 
   it('freeText: undefined keeps, null removes, value replaces', () => {
     expect(mergeTenant(base, { id: 'x' }).tree.freeText).toEqual(base.tree.freeText);
     expect(mergeTenant(base, { id: 'x', freeText: null }).tree.freeText).toBeUndefined();
-    const ft = { when: { fact: 'p', op: 'truthy' as const }, maxLength: 10, fallback: 'a' };
+    const ft = { when: { fact: 'p', op: 'truthy' as const }, maxMessages: 3 };
     expect(mergeTenant(base, { id: 'x', freeText: ft }).tree.freeText).toEqual(ft);
   });
 

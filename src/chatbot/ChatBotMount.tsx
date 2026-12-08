@@ -21,7 +21,7 @@
 
 import { Suspense, lazy, useEffect, useId, useState } from 'react';
 
-import { handleError, useAIConfig } from '@donotdev/core';
+import { handleError, translateChatText, useAIConfig } from '@donotdev/core';
 
 import { getChatbotLauncher } from './host';
 import {
@@ -30,12 +30,10 @@ import {
   defaultChatAvatar,
 } from './react/ChatLauncher';
 import { ChatPanelShell } from './react/ChatPanelShell';
-import { translateChatText } from './react/helpers';
 import { loadChatWindow } from './react/loadChatWindow';
 import { useChatShell } from './react/shell';
 import {
-  setChatbotLauncher,
-  setChatbotRuntime,
+  setChatbot,
   useChatbot,
   useChatbotStore,
 } from './useChatbot';
@@ -49,7 +47,7 @@ const LazyChatBot = lazy(() =>
     .then((m) => ({ default: m.ChatBot }))
     .catch((error: unknown): { default: () => null } => {
       handleError(error, { userMessage: 'Chatbot: the bot failed to load' });
-      setChatbotRuntime('failed');
+      setChatbot({ runtime: 'failed' });
       return { default: () => null };
     })
 );
@@ -96,7 +94,7 @@ function ChatBotLauncher() {
   }, [failed, open, shell]);
 
   const press = () => {
-    setChatbotLauncher({ entry: useChatbotStore.getState().entry ?? 'launcher' });
+    setChatbot({ entry: useChatbotStore.getState().entry ?? 'launcher' });
     shell.setOpen(true);
     prefetch();
   };

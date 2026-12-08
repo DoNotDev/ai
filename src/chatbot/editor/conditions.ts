@@ -16,7 +16,7 @@ import type { ChatCondition, ChatFactValue } from '@donotdev/core';
 
 /** A fact the app supplies, offered in the condition editor. */
 export interface ChatEditorFact {
-  /** Fact name (`signedIn`, `orderCount`). */
+  /** Fact name (`isPro`, `orderCount`). */
   name: string;
   /** Translated label shown to the admin (`Signed in`). */
   label: string;
@@ -57,10 +57,9 @@ export const CHAT_CLAUSE_OPS: Readonly<
 };
 
 /**
- * Facts the bot adds on its own: the session's `role`, `tier` and `signedIn` (fixed per release,
- * `signedIn` from the role: a condition on them cuts the tree, enforced by the database), the
- * engine's `channel` and
- * `visited:<nodeId>` for every node.
+ * Facts the bot adds on its own: the session's `audience` level (fixed per release: a condition on
+ * it cuts the tree, enforced by the database; compared with `public`, `customer`, `pro`,
+ * `staff`), the engine's `channel` and `visited:<nodeId>` for every node.
  *
  * @param nodeIds - Node ids of the tree
  * @param t - Translate (`ai` namespace)
@@ -71,13 +70,7 @@ export function getBuiltinChatFacts(
   t: ChatEditorTranslate
 ): ChatEditorFact[] {
   return [
-    { name: CHATBOT_SESSION_FACTS.ROLE, label: t('chatbotEditor.fact.role'), type: 'string' },
-    { name: CHATBOT_SESSION_FACTS.TIER, label: t('chatbotEditor.fact.tier'), type: 'string' },
-    {
-      name: CHATBOT_SESSION_FACTS.SIGNED_IN,
-      label: t('chatbotEditor.fact.signedIn'),
-      type: 'boolean',
-    },
+    { name: CHATBOT_SESSION_FACTS.AUDIENCE, label: t('chatbotEditor.fact.audience'), type: 'string' },
     { name: 'channel', label: t('chatbotEditor.fact.channel'), type: 'string' },
     ...nodeIds.map((id) => ({
       name: `${CHAT_VISITED_FACT_PREFIX}${id}`,

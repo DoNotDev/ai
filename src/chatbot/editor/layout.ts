@@ -3,9 +3,9 @@
 /**
  * @fileoverview Chat tree layout
  * @description Deterministic layered layout of a decision tree for the editor canvas: layer =
- * breadth-first depth from the roots (in root order), nodes of a layer side by side in discovery
+ * breadth-first depth from the welcome steps (level order, lowest first), nodes of a layer side by side in discovery
  * order, layers stacked top to bottom. Back edges and cycles are fine (a node keeps the depth it
- * was first reached at). Nodes no root reaches come last, one layered block per unreached start.
+ * was first reached at). Nodes no welcome step reaches come last, one layered block per unreached start.
  * Pure: same tree, same positions. No React Flow import.
  *
  * @version 0.1.0
@@ -13,6 +13,7 @@
  * @author AMBROISE PARK Consulting
  */
 
+import { CHAT_AUDIENCES } from '@donotdev/core';
 import type { ChatNode, ChatTree } from '@donotdev/core';
 
 /** One outgoing link of a node: its target and which part of the node points there. */
@@ -38,8 +39,13 @@ export function getNodeLinks(node: ChatNode): ChatNodeLink[] {
     for (const choice of node.choices) add(choice.next, `choice:${choice.id}`);
     return links;
   }
+  if (node.kind === 'propose') {
+    add(node.noneNext, 'noneNext');
+    add(node.onError, 'onError');
+    return links;
+  }
   add(node.next, 'next');
-  if (node.kind === 'resolve') add(node.onError, 'onError');
+  if (node.kind === 'resolve' || node.kind === 'generate') add(node.onError, 'onError');
   return links;
 }
 
@@ -52,7 +58,7 @@ export interface ChatNodePosition {
 /** Layout of a tree. */
 export interface ChatTreeLayout {
   positions: Record<string, ChatNodePosition>;
-  /** Layer of each node (0 = roots; unreached blocks restart at 0 below). */
+  /** Layer of each node (0 = welcome steps; unreached blocks restart at 0 below). */
   depth: Record<string, number>;
 }
 
@@ -134,9 +140,8 @@ export function layoutChatTree(
   };
 
   placeBlock([
-    ...tree.roots.map((root) => root.node),
+    ...CHAT_AUDIENCES.flatMap((level) => tree.welcome[level] ?? []),
     ...(tree.intents ?? []).map((intent) => intent.next),
-    ...(tree.freeText ? [tree.freeText.fallback] : []),
   ]);
   for (const id of Object.keys(tree.nodes)) {
     if (depth[id] === undefined) placeBlock([id]);

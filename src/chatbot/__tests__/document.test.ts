@@ -18,10 +18,7 @@ const tenant: ChatTenant = {
   config: { tone: 'warm' },
   tree: {
     version: 1,
-    roots: [
-      { when: { fact: 'signedIn', op: 'truthy' }, node: 'menu' },
-      { node: 'hello' },
-    ],
+    welcome: { public: 'hello', customer: 'menu' },
     nodes: {
       hello: {
         kind: 'message',
@@ -72,13 +69,13 @@ function createChatTreeDocument(
 }
 
 describe('tree documents', () => {
-  it('an empty document is valid JSON-storable, has no node and no text', () => {
+  it('an empty document is valid JSON-storable, has no node and no text, and a scope line to write', () => {
     const doc = createEmptyChatTreeDocument('shop');
     expect(doc).toEqual({
       tenantId: 'shop',
       namespace: 'shop',
       version: 0,
-      tree: { version: 1, roots: [], nodes: {} },
+      tree: { version: 1, welcome: {}, nodes: {}, scope: [{ key: 'scope.1' }] },
       messages: {},
     });
     expect(JSON.parse(JSON.stringify(doc))).toEqual(doc);
@@ -225,11 +222,75 @@ describe('tree documents', () => {
     ]);
   });
 
+  it('scope and reply lines are tree texts: each in every language; `{{app}}` is a live value', () => {
+    const doc: ChatTreeDocument = {
+      tenantId: 'shop',
+      namespace: 'shop',
+      version: 0,
+      tree: {
+        version: 1,
+        welcome: { public: 'hi' },
+        nodes: { hi: { kind: 'message', text: { key: 'hi' } } },
+        freeText: { when: { all: [] } },
+        scope: [{ key: 'scope.orders' }],
+        replies: { isAI: [{ key: 'own.isAI' }] },
+      },
+      messages: {
+        en: { hi: 'Hi', 'scope.orders': 'Follow your orders', 'own.isAI': "Yes, {{app}}'s assistant." },
+        fr: { hi: 'Salut', 'scope.orders': 'Suivre vos commandes' },
+      },
+    };
+    const contract = { params: [], actions: [{ name: 'contact', handoff: true }] };
+    expect(validateChatTreeDocument(doc, contract).map((i) => [i.code, i.params.key, i.params.language])).toEqual([
+      ['missingText', 'own.isAI', 'fr'],
+    ]);
+    const both = { ...doc, messages: { ...doc.messages, fr: { ...doc.messages.fr, 'own.isAI': 'Oui, {{app}}.' } } };
+    expect(validateChatTreeDocument(both, contract)).toEqual([]);
+  });
+
   it('flags a node id the app jumps to (contract nodes) that the tree lacks, publish-blocking', () => {
     const doc = createChatTreeDocument(tenant, locales);
     expect(validateChatTreeDocument(doc, { nodes: ['menu'] })).toEqual([]);
     expect(validateChatTreeDocument(doc, { nodes: ['menu', 'advise'] })).toEqual([
       expect.objectContaining({ code: 'missingNode', params: { node: 'advise' } }),
+    ]);
+  });
+
+  it('propose step: plural forms alone are its text; {{count}} and {{group}} are filled at runtime', () => {
+    const doc: ChatTreeDocument = {
+      tenantId: 'shop',
+      namespace: 'shop',
+      version: 0,
+      tree: {
+        version: 1,
+        welcome: { public: 'advise' },
+        nodes: {
+          advise: {
+            kind: 'propose',
+            source: 'products',
+            intent: { key: 'i' },
+            groupText: { key: 'g' },
+            results: { key: 'r' },
+            followUp: { key: 'f', alt: ['f2'] },
+            none: { key: 'n' },
+            onError: 'advise',
+            level: 'L3',
+          },
+        },
+        scope: [{ key: 's' }],
+      },
+      messages: {
+        en: { i: 'find', g: 'From {{group}}', r_one: '{{count}} product', r_other: '{{count}} products', f: 'More?', f2: 'Else?', n: 'None', s: 'Find products' },
+      },
+    };
+    const contract = { params: [], sources: [{ name: 'products', card: 'product' }] };
+    expect(validateChatTreeDocument(doc, contract)).toEqual([]);
+    const { r_one: _one, r_other: _other, f2: _f2, ...missing } = doc.messages.en!;
+    expect(
+      validateChatTreeDocument({ ...doc, messages: { en: missing } }, contract).map((i) => [i.code, i.params.key])
+    ).toEqual([
+      ['missingText', 'r'],
+      ['missingText', 'f2'],
     ]);
   });
 

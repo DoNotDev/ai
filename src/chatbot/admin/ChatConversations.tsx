@@ -28,8 +28,13 @@ import {
   Text,
 } from '@donotdev/components';
 import type { TableColumn } from '@donotdev/components';
-import { formatDate, useTranslation } from '@donotdev/core';
-import type { ChatStoredConversation, ChatStoredTurn } from '@donotdev/core';
+import { formatDate, translateChatText, useTranslation } from '@donotdev/core';
+import type {
+  ChatOutputText,
+  ChatRouting,
+  ChatStoredConversation,
+  ChatStoredTurn,
+} from '@donotdev/core';
 
 import { ChatbotNotConfigured } from './ChatbotNotConfigured';
 import {
@@ -72,7 +77,7 @@ interface ConversationRow extends Record<string, unknown> {
   user: string;
   device: string;
   outcome: string;
-  csat: string;
+  ratings: string;
   turns: number;
 }
 
@@ -82,37 +87,68 @@ interface TurnRow extends Record<string, unknown> {
   at: string;
   actor: string;
   node: string;
-  input: string;
+  message: string;
   cost: string;
 }
 
 type Translate = (key: string, params?: Record<string, unknown>) => string;
 
 /**
- * What the visitor did on a turn, in words (clicked choice, typed text, form answers, end
- * rating); null for a bot turn.
- *
- * @param turn - Stored turn
- * @param t - Translate (`ai` namespace)
+ * A stored routing in words: the target's id (after `step:` or `intent:`) and its
+ * confidence, two decimals; `blocked` alone.
  */
-export function describeChatTurnInput(
-  turn: ChatStoredTurn,
-  t: Translate
-): string | null {
-  const input = turn.input;
-  if (!input) return null;
+const describeChatRouting = ({ target, confidence }: ChatRouting): string => {
+  const id = target.slice(target.lastIndexOf(':') + 1);
+  return confidence === null ? id : `${id} (${confidence.toFixed(2)})`;
+};
+
+/**
+ * A turn in words, verbatim as the visitor saw it (each text's `rendered`; one stored before
+ * 2026-12-08 reads "no longer available"): a bot turn's lines and replies; the visitor's tapped
+ * reply, typed text with how the router read it (« salut ça va → greeting (0.94) »: the target's
+ * id without its kind prefix, Jev's confidence; « → blocked » has none), a prompt's answer, a
+ * generate step's reply (its text, verbatim) or the reply its check refused (marked, never shown to
+ * the visitor), a 👍 / 👎 rating, the former end rating.
+ *
+ * @param turn - Stored turn (as read: `parseChatStoredTurn`)
+ * @param t - Translate (`ai` namespace)
+ * @returns The turn's text, empty when it showed nothing
+ */
+export function describeChatTurn(turn: ChatStoredTurn, t: Translate): string {
   const parts: string[] = [];
-  if (input.choiceId) parts.push(t('chatbotAdmin.input.choice', { id: input.choiceId }));
-  if (input.text) parts.push(input.text);
+  const say = (text: ChatOutputText) => translateChatText(t, text);
+  for (const output of turn.outputs ?? []) {
+    if (output.type === 'text' && turn.input?.choiceId !== undefined) {
+      parts.push(t('chatbotAdmin.input.choice', { label: say(output.text) }));
+    } else if (output.type === 'text' || output.type === 'error') {
+      parts.push(say(output.text));
+    } else if (output.type === 'choices') {
+      parts.push(output.choices.map((choice) => say(choice.label)).join(' · '));
+    }
+  }
+  const input = turn.input;
+  if (!input) return parts.join(' · ');
+  if (input.text) {
+    parts.push(input.route ? `${input.text} → ${describeChatRouting(input.route)}` : input.text);
+  }
+  if (input.refused !== undefined) parts.push(t('chatbotAdmin.input.refused', { text: input.refused }));
   for (const [field, value] of Object.entries(input.answers ?? {})) {
     parts.push(`${field}: ${typeof value === 'string' ? value : value.join(', ')}`);
   }
+  if (input.ratedSeq !== undefined) {
+    parts.push(
+      t(`chatbotAdmin.input.rating.${input.rating ?? 'cleared'}`, { seq: input.ratedSeq })
+    );
+  }
+  // The former end rating (1-3), stored before 2026-12-04.
   if (input.csat) {
-    const score = t(`chatbot.csat.scores.${input.csat.score}`);
     parts.push(
       input.csat.comment
-        ? t('chatbotAdmin.input.csatComment', { score, comment: input.csat.comment })
-        : t('chatbotAdmin.input.csat', { score })
+        ? t('chatbotAdmin.input.csatComment', {
+            score: input.csat.score,
+            comment: input.csat.comment,
+          })
+        : t('chatbotAdmin.input.csat', { score: input.csat.score })
     );
   }
   return parts.join(' · ');
@@ -154,8 +190,13 @@ function ChatConversationsBody({
     conversation.outcomeAction
       ? `${t(`chatbotEntities.options.outcome.${conversation.outcome}`)}: ${conversation.outcomeAction}`
       : t(`chatbotEntities.options.outcome.${conversation.outcome}`);
-  const scoreOf = (conversation: ChatStoredConversation) =>
-    conversation.csatScore === null ? none : t(`chatbot.csat.scores.${conversation.csatScore}`);
+  const ratingsOf = (conversation: ChatStoredConversation) =>
+    conversation.ratingsUp + conversation.ratingsDown === 0
+      ? none
+      : t('chatbotAdmin.conversations.ratings', {
+          up: conversation.ratingsUp,
+          down: conversation.ratingsDown,
+        });
 
   const rows: ConversationRow[] = (conversations.data ?? []).map((conversation) => ({
     id: conversation.conversationId,
@@ -165,7 +206,7 @@ function ChatConversationsBody({
       ? t(`chatbotEntities.options.device.${conversation.device}`)
       : none,
     outcome: outcomeOf(conversation),
-    csat: scoreOf(conversation),
+    ratings: ratingsOf(conversation),
     turns: conversation.turnCount,
   }));
   const columns: TableColumn<ConversationRow>[] = [
@@ -173,7 +214,7 @@ function ChatConversationsBody({
     { key: 'user', title: c('user'), dataIndex: 'user' },
     { key: 'device', title: c('device'), dataIndex: 'device' },
     { key: 'outcome', title: c('outcome'), dataIndex: 'outcome' },
-    { key: 'csat', title: c('csat'), dataIndex: 'csat' },
+    { key: 'ratings', title: c('ratings'), dataIndex: 'ratings' },
     { key: 'turns', title: c('turns'), dataIndex: 'turns', align: 'end' },
   ];
   const open = conversations.data?.find((item) => item.conversationId === conversationId);
@@ -222,7 +263,10 @@ function ChatConversationsBody({
                 items={[
                   { label: c('at'), value: when(open.lastAt) },
                   { label: c('user'), value: who(open.userId) },
-                  { label: c('audience'), value: open.audience ?? none },
+                  {
+                    label: c('audience'),
+                    value: open.audience ? t(`chatbotEntities.options.audience.${open.audience}`) : none,
+                  },
                   {
                     label: c('device'),
                     value: open.device ? t(`chatbotEntities.options.device.${open.device}`) : none,
@@ -232,15 +276,7 @@ function ChatConversationsBody({
                     value: open.entry ? t(`chatbotEntities.options.entry.${open.entry}`) : none,
                   },
                   { label: c('outcome'), value: outcomeOf(open) },
-                  {
-                    label: c('csat'),
-                    value: open.csatComment
-                      ? t('chatbotAdmin.conversations.csatComment', {
-                          score: scoreOf(open),
-                          comment: open.csatComment,
-                        })
-                      : scoreOf(open),
-                  },
+                  { label: c('ratings'), value: ratingsOf(open) },
                   {
                     label: c('version'),
                     value: open.treeVersion === null ? none : String(open.treeVersion),
@@ -286,7 +322,7 @@ function ConversationTurns({
     }),
     actor: t(`chatbotEntities.options.actor.${turn.actor}`),
     node: turn.nodeId,
-    input: describeChatTurnInput(turn, t) ?? none,
+    message: describeChatTurn(turn, t) || none,
     cost: turn.cost
       ? t('chatbotAdmin.conversations.costValue', {
           usd: turn.cost.usd.toFixed(5),
@@ -298,7 +334,7 @@ function ConversationTurns({
     { key: 'at', title: c('at'), dataIndex: 'at' },
     { key: 'actor', title: c('actor'), dataIndex: 'actor' },
     { key: 'node', title: c('node'), dataIndex: 'node' },
-    { key: 'input', title: c('input'), dataIndex: 'input', lines: 2 },
+    { key: 'message', title: c('message'), dataIndex: 'message', lines: 2 },
     { key: 'cost', title: c('cost'), dataIndex: 'cost', align: 'end' },
   ];
 

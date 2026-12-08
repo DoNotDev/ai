@@ -60,11 +60,9 @@ describe('conditions in plain words', () => {
     );
   });
 
-  it('labels the bot facts: session facts, channel, visited', () => {
+  it('labels the bot facts: audience, channel, visited', () => {
     expect(getBuiltinChatFacts(['menu'], t)).toEqual([
-      { name: 'role', label: 'fact.role', type: 'string' },
-      { name: 'tier', label: 'fact.tier', type: 'string' },
-      { name: 'signedIn', label: 'fact.signedIn', type: 'boolean' },
+      { name: 'audience', label: 'fact.audience', type: 'string' },
       { name: 'channel', label: 'fact.channel', type: 'string' },
       { name: 'visited:menu', label: 'fact.visited(menu)', type: 'boolean' },
     ]);

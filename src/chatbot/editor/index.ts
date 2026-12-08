@@ -5,7 +5,7 @@
  * @description Visual editor of a decision tree (admin, client only), built on React Flow
  * (`@xyflow/react`, optional peer: only this entry imports it) and its base stylesheet. Also the
  * editor's pure parts: layout, edits, condition sentences, store (with undo / redo), workshop mode
- * (cards, edits, layout, keys of `ChatTreeWorkshop`). Documents and the audience cut are in `@donotdev/ai/chatbot`, the
+ * (cards, edits, layout, keys of `ChatTreeWorkshop`). Documents and the audience-level cut are in `@donotdev/ai/chatbot`, the
  * storage calls in `@donotdev/ai/chatbot/admin`.
  *
  * @version 0.1.0
@@ -35,22 +35,30 @@ export type {
 } from './store';
 export {
   CHAT_EDITOR_ID_PATTERN,
-  CHAT_EDITOR_PROMPT_MAX_LENGTH,
+  addChatActionLabel,
+  addChatGenerateText,
   addChatChoice,
   addChatNode,
-  addChatRoot,
+  addChatPromptIntent,
+  addChatReply,
+  addChatScopeLine,
   findNodeReferences,
   moveChatChoice,
-  moveChatRoot,
   removeChatChoice,
+  removeChatGenerateText,
   removeChatNode,
-  removeChatRoot,
+  removeChatReply,
+  removeChatScopeLine,
   removeUnreferencedChatTexts,
   setChatChoice,
+  setChatFallback,
   setChatNode,
-  setChatRootCondition,
+  setChatScopeCondition,
   setChatText,
   setChatTextCondition,
+  setChatWelcome,
+  addChatTextWording,
+  removeChatTextWording,
 } from './edits';
 export type {
   ChatNodeDefaults,

@@ -43,8 +43,11 @@ export function buildChatRouteCandidates(
 }
 
 /**
- * An engine router that asks the route function. An empty candidate list routes nowhere without
- * a call (the tree's fallback runs).
+ * An engine router that asks the route function, on every message (the framework-reserved intents
+ * are always candidates; the function also answers `outOfScope`, `unclear` and `abuse`). The
+ * function's outcome (a candidate id, `CHAT_ROUTE.OUT_OF_SCOPE`, `UNCLEAR`, `ABUSE` or
+ * `BLOCKED`), Jev's confidence (`null` for `BLOCKED`) and its cost (none when no Jev call was
+ * made) pass through.
  *
  * @param call - Calls the route function (e.g. the `callable` provider)
  * @param translate - Read on every call: translates a tenant text with the current live values
@@ -55,12 +58,15 @@ export function createChatRouter(
   translate: () => (text: ChatText) => string
 ): ChatRouter {
   return async ({ text, candidates }) => {
-    if (candidates.length === 0) return { target: null };
     const result = await call({
       text: text.slice(0, CHAT_ROUTE.TEXT_MAX),
       candidates: buildChatRouteCandidates(candidates, translate()),
     });
-    return { target: result.target, cost: result.cost };
+    return {
+      target: result.target,
+      confidence: result.confidence,
+      ...(result.cost ? { cost: result.cost } : {}),
+    };
   };
 }
 
@@ -70,7 +76,8 @@ export function createChatRouter(
  * (the engine runs the node's error path and reports it).
  *
  * @param request - Text and candidates
- * @returns Chosen candidate id (or null) and the routing cost
+ * @returns The outcome (candidate id, `outOfScope`, `unclear`, `abuse` or `blocked`) and the
+ *   routing cost
  */
 export function callChatRoute(
   request: ChatRouteRequest

@@ -12,12 +12,22 @@
  * @author AMBROISE PARK Consulting
  */
 
-import { CHAT_CHANNELS, CHAT_CSAT_SCORES, CHAT_LEVELS } from '@donotdev/core';
+import {
+  CHAT_AUDIENCES,
+  CHAT_CHANNELS,
+  CHAT_CSAT_SCORES,
+  CHAT_LEVELS,
+  CHAT_RATINGS,
+} from '@donotdev/core';
 import type {
+  ChatAudience,
   ChatCsatScore,
+  ChatOutput,
+  ChatRating,
   ChatDevice,
   ChatEntry,
   ChatFactValue,
+  ChatConversationSummary,
   ChatHostContract,
   ChatRelease,
   ChatStoredTurn,
@@ -26,6 +36,9 @@ import type {
   ChatTurnRecord,
 } from '@donotdev/core';
 
+import type { ChatHistoryTurn } from './history';
+import { storedChatOutputs } from './history';
+
 type Json = Record<string, unknown>;
 
 const isObject = (value: unknown): value is Json =>
@@ -33,6 +46,27 @@ const isObject = (value: unknown): value is Json =>
 
 function fail(what: string, reason: string): never {
   throw new Error(`Stored chatbot ${what} is malformed: ${reason}`);
+}
+
+/**
+ * Checks an answer rating in a stored turn's input (`rating`, `ratedSeq`, `ratedConversationId`):
+ * guest-written values that feed the statistics and the history.
+ */
+function checkRating(what: string, input: Json): void {
+  if (input.rating === undefined && input.ratedSeq === undefined) return;
+  if (input.rating !== null && !CHAT_RATINGS.includes(input.rating as ChatRating)) {
+    fail(what, `input.rating must be one of ${CHAT_RATINGS.join(', ')} or null`);
+  }
+  if (
+    typeof input.ratedSeq !== 'number' ||
+    !Number.isInteger(input.ratedSeq) ||
+    input.ratedSeq < 1
+  ) {
+    fail(what, 'input.ratedSeq must be a positive integer');
+  }
+  if (input.ratedConversationId !== undefined && typeof input.ratedConversationId !== 'string') {
+    fail(what, 'input.ratedConversationId must be a string');
+  }
 }
 
 function text(what: string, row: Json, key: string): string {
@@ -51,15 +85,15 @@ function integer(what: string, row: Json, key: string, min: number): number {
   return value;
 }
 
-/** Outline of a tree: version, roots array, nodes object. */
+/** Outline of a tree: version, welcome object, nodes object. */
 function tree(what: string, value: unknown): ChatTree {
   if (
     !isObject(value) ||
     typeof value.version !== 'number' ||
-    !Array.isArray(value.roots) ||
+    !isObject(value.welcome) ||
     !isObject(value.nodes)
   ) {
-    fail(what, 'tree must have a version, roots (array) and nodes (object)');
+    fail(what, 'tree must have a version, welcome (object) and nodes (object)');
   }
   // why: outline checked above; the nodes were validated by the editor at publish time.
   return value as unknown as ChatTree;
@@ -151,8 +185,7 @@ export function parseChatRelease(row: unknown): ChatRelease {
   return {
     tenantId: text(what, row, 'tenantId'),
     version: integer(what, row, 'version', 1),
-    role: text(what, row, 'role'),
-    tier: text(what, row, 'tier'),
+    audience: audienceOf(what, row),
     language: text(what, row, 'language'),
     namespace: text(what, row, 'namespace'),
     tree: tree(what, row.tree),
@@ -166,7 +199,7 @@ const LEVELS: readonly string[] = Object.values(CHAT_LEVELS);
 const CHANNELS: readonly string[] = Object.values(CHAT_CHANNELS);
 
 /** ISO string of a stored timestamp (string or Date). */
-function instant(what: string, value: unknown): string {
+function instant(what: string, value: unknown, key = 'at'): string {
   const date =
     value instanceof Date
       ? value
@@ -174,7 +207,7 @@ function instant(what: string, value: unknown): string {
         ? new Date(value)
         : null;
   if (!date || Number.isNaN(date.getTime()))
-    fail(what, 'at must be a timestamp');
+    fail(what, `${key} must be a timestamp`);
   return date.toISOString();
 }
 
@@ -194,14 +227,24 @@ function optionalOf<T extends string>(
   return value as T;
 }
 
+/** The audience of a release row (`CHAT_AUDIENCES`). */
+const audienceOf = (what: string, row: Json): ChatAudience => {
+  const level = optionalOf<ChatAudience>(what, row, 'audience', CHAT_AUDIENCES);
+  if (level === null) fail(what, `audience must be one of ${CHAT_AUDIENCES.join(', ')}`);
+  return level;
+};
+
 const optionalText = (value: unknown): string | null =>
   typeof value === 'string' && value !== '' ? value : null;
 
 /**
  * A turn row as the CRUD layer returns it (entity field names of `chatbotTurnEntity`). The JSON
  * parts (`input`, `outputs`, `cost`) are checked for their shape only (object, array, object):
- * the entity's field schemas bound their size, not their inner fields; except the end rating's
- * score (`input.csat.score`), which must be on the `CHAT_CSAT_SCORES` scale (1-3).
+ * the entity's field schemas bound their size, not their inner fields; displayed texts read
+ * verbatim (`storedChatOutputs`: one without its `rendered` shows "no longer available"); except what the
+ * statistics count: an answer rating (`input.rating` `up` / `down` / null with a positive integer
+ * `input.ratedSeq`) and the former end rating's score (`input.csat.score`, 1-3, stored before
+ * 2026-12-04).
  *
  * @param row - CRUD row
  * @returns The stored turn (`userId`: the login, `createdById`)
@@ -222,7 +265,8 @@ export function parseChatStoredTurn(row: unknown): ChatStoredTurn {
   const outputs = row.outputs ?? null;
   const cost = row.cost ?? null;
   if (input !== null && !isObject(input)) fail(what, 'input must be an object');
-  // The end rating feeds the statistics: its score must be on the 1-3 scale (guest-written).
+  // Ratings feed the statistics (guest-written): checked.
+  if (input !== null) checkRating(what, input);
   if (input !== null && input.csat !== undefined) {
     const score = isObject(input.csat) ? input.csat.score : undefined;
     if (!CHAT_CSAT_SCORES.includes(score as ChatCsatScore)) {
@@ -248,7 +292,7 @@ export function parseChatStoredTurn(row: unknown): ChatStoredTurn {
     nodeId: text(what, row, 'nodeId'),
     level,
     ...(input ? { input } : {}),
-    ...(outputs ? { outputs } : {}),
+    ...(outputs ? { outputs: storedChatOutputs(outputs as ChatOutput[]) } : {}),
     ...(cost ? { cost } : {}),
     ...(row.ended === true ? { ended: true } : {}),
   } as unknown as ChatTurnRecord;
@@ -257,9 +301,77 @@ export function parseChatStoredTurn(row: unknown): ChatStoredTurn {
     userId: optionalText(row.createdById),
     page: optionalText(row.page),
     language: optionalText(row.language),
-    role: optionalText(row.role),
-    tier: optionalText(row.tier),
+    audience: optionalOf<ChatAudience>(what, row, 'audience', CHAT_AUDIENCES),
     entry: optionalOf<ChatEntry>(what, row, 'entry', ENTRIES),
     device: optionalOf<ChatDevice>(what, row, 'device', DEVICES),
+  };
+}
+
+/**
+ * A turn row as a signed-in visitor reads it (their own, the `user` fields of
+ * `chatbotTurnEntity`): what a stored conversation is redrawn and rebuilt from. `input` and
+ * `outputs` are checked for their shape (object, array), plus the rating; displayed texts read
+ * verbatim (`storedChatOutputs`).
+ *
+ * @param row - CRUD row
+ * @returns The history turn
+ * @throws {Error} A malformed row
+ */
+export function parseChatHistoryTurn(row: unknown): ChatHistoryTurn {
+  const what = 'history turn';
+  if (!isObject(row)) fail(what, 'not an object');
+  const actor = row.actor;
+  if (actor !== 'user' && actor !== 'bot') fail(what, 'actor must be user or bot');
+  const input = row.input ?? null;
+  const outputs = row.outputs ?? null;
+  if (input !== null && !isObject(input)) fail(what, 'input must be an object');
+  if (outputs !== null && !Array.isArray(outputs)) fail(what, 'outputs must be an array');
+  if (input !== null) checkRating(what, input);
+  // why: shapes checked above; inner JSON fields are as the bot wrote them.
+  return {
+    conversationId: text(what, row, 'conversationId'),
+    seq: integer(what, row, 'seq', 1),
+    at: instant(what, row.at),
+    actor,
+    nodeId: text(what, row, 'nodeId'),
+    ...(input ? { input: input as ChatHistoryTurn['input'] } : {}),
+    ...(outputs ? { outputs: storedChatOutputs(outputs as unknown as ChatOutput[]) } : {}),
+  };
+}
+
+/**
+ * A row of the view `chatbot_conversations` as a signed-in visitor reads it (their own
+ * conversations, `readChatConversations`): its id, first and latest turn times, the audience of
+ * its latest turn, and its opening line (`opening`: the outputs of its first pick or typed text;
+ * its first `text` or `userText` output is kept, its text read verbatim: `storedChatOutputs`).
+ *
+ * @param row - Report row (entity field names)
+ * @returns The summary
+ * @throws {Error} A malformed row
+ */
+export function parseChatConversationSummary(
+  row: unknown
+): ChatConversationSummary {
+  const what = 'conversation summary';
+  if (!isObject(row)) fail(what, 'not an object');
+  const opening = row.opening ?? null;
+  if (opening !== null && !Array.isArray(opening))
+    fail(what, 'opening must be an array');
+  // why: the shape of each output is checked below; inner fields are as the bot wrote them.
+  const line =
+    (opening as readonly unknown[] | null)?.find(
+      (output): output is ChatOutput =>
+        isObject(output) &&
+        ((output.type === 'text' &&
+          isObject(output.text) &&
+          typeof output.text.key === 'string') ||
+          (output.type === 'userText' && typeof output.value === 'string'))
+    ) ?? null;
+  return {
+    conversationId: text(what, row, 'conversationId'),
+    startedAt: instant(what, row.startedAt, 'startedAt'),
+    lastAt: instant(what, row.lastAt, 'lastAt'),
+    audience: optionalOf<ChatAudience>(what, row, 'audience', CHAT_AUDIENCES),
+    opening: line && storedChatOutputs([line])[0]!,
   };
 }

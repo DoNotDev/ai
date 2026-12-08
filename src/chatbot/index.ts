@@ -3,8 +3,8 @@
 /**
  * @fileoverview Chatbot entry (`@donotdev/ai/chatbot`)
  * @description Headless decision-tree chatbot engine and the bot's pure parts: host contract
- * checks, audience cut (role x tier) and releases, batched turn queue, typed-text router,
- * analytics. No React, no AI SDK, no storage: the web widget is `@donotdev/ai/chatbot/react`, the
+ * checks, audiences, cut per level and releases, batched turn queue, typed-text router,
+ * scored-proposals call, analytics. No React, no AI SDK, no storage: the web widget is `@donotdev/ai/chatbot/react`, the
  * SSOT hook `useChatbot` is in `@donotdev/ai`, the admin's CRUD storage calls in
  * `@donotdev/ai/chatbot/admin`. Tree, node, output, turn-record, contract, release and API types
  * come from `@donotdev/core`.
@@ -15,22 +15,39 @@
  */
 
 export { evaluateCondition } from './conditions';
-export { CHAT_RECOVERY_NODES, createChatEngine } from './engine';
+export {
+  CHAT_ACTION_OFFER_PREFIX,
+  CHAT_RECOVERY_NODES,
+  CHAT_REPLY_NODES,
+  CHAT_STAYING_NODES,
+  createChatEngine,
+  isChatAnswer,
+} from './engine';
 export { mergeTenant } from './tenant';
 export type {
   ChatActionContext,
   ChatActionHandler,
   ChatEngine,
   ChatEngineConfig,
-  ChatCsatStage,
+  ChatConversationState,
   ChatEngineSnapshot,
   ChatEngineState,
   ChatResolver,
   ChatResolverInput,
   ChatResolverResult,
+  ChatResumeOptions,
   ChatRouter,
   ChatRouterCandidate,
   ChatRouterInput,
+  ChatProposer,
+  ChatFaq,
+  ChatFaqAnswer,
+  ChatFaqInput,
+  ChatGenerator,
+  ChatGeneratorInput,
+  ChatGeneratorResult,
+  ChatProposerInput,
+  ChatProposerResult,
   ChatRouterResult,
 } from './types';
 export { CHAT_SNAPSHOT_VERSION } from './types';
@@ -43,6 +60,7 @@ export type {
   ChatTurnsSummary,
   ChatTurnsSummaryOptions,
   ChatUnmatchedText,
+  ChatStepCount,
   ChatVersionedStepCount,
   ChatVersionedTurnInput,
 } from './summarizeTurns';
@@ -53,11 +71,16 @@ export {
 export type {
   ChatConversationsSummary,
   ChatConversationsSummaryOptions,
-  ChatCsatComment,
+  ChatDownConversation,
   ChatOutcomeBreakdownRow,
   ChatOutcomeCounts,
 } from './summarizeConversations';
-export { isValidCondition, validateTree, validateTreeIssues } from './validateTree';
+export {
+  chatTreeTakesText,
+  isValidCondition,
+  validateTree,
+  validateTreeIssues,
+} from './validateTree';
 export type {
   ChatTreeContractCheck,
   ChatTreeIssue,
@@ -69,6 +92,7 @@ export {
   EMPTY_CHAT_CONTRACT,
   assertChatHost,
   chatHandoffActions,
+  chatLiveParams,
   findChatHostMismatches,
   validateChatContract,
 } from './contract';
@@ -76,9 +100,10 @@ export {
   ChatReleaseError,
   buildChatReleases,
   chatAudienceFacts,
-  chatAudienceLabel,
-  chatbotAudiences,
+  chatAudiences,
+  chatAudienceRule,
   chatTreeDocumentFromRelease,
+  chatVisitorAudiences,
   cutChatContract,
   cutChatMessages,
   cutChatTree,
@@ -90,6 +115,7 @@ export {
   CHAT_TURNS_FLUSH_MS,
   CHAT_TURNS_MAX_PER_CALL,
   createChatTurnQueue,
+  isChatTurnConflict,
   toChatTurnBatches,
 } from './turnQueue';
 export type {
@@ -103,6 +129,20 @@ export {
   callChatRoute,
   createChatRouter,
 } from './route';
+export { callChatPropose, createChatProposer } from './propose';
+export { callChatGenerate, createChatGenerator } from './generate';
+export { callChatFaq, createChatFaq } from './faq';
+export type { ChatGenerateRelease } from './generate';
+export { callChatClaim } from './claim';
+export {
+  CHAT_HISTORY_UNAVAILABLE,
+  CHAT_TURN_ID_PREFIX,
+  chatConversationFromTurns,
+  chatMessagesFromTurns,
+  renderChatOutputs,
+  storedChatOutputs,
+} from './history';
+export type { ChatHistoryTurn } from './history';
 export {
   parseChatRelease,
   parseChatStoredTurn,
@@ -128,6 +168,8 @@ export type { ChatI18nBundleTarget, ChatTextUse } from './document';
 // Contract, release, message and stored-turn types live in @donotdev/core; re-exported for bot code.
 export type {
   ChatAudience,
+  ChatAudienceMap,
+  ChatAudienceRule,
   ChatHostContract,
   ChatMessage,
   ChatRelease,

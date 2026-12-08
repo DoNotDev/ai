@@ -43,6 +43,8 @@ export interface ChatEditorContext {
   actions: readonly ChatEditorOption[];
   /** Contract lookups (resolve nodes), translated labels. */
   lookups: readonly ChatEditorOption[];
+  /** Contract sources (propose steps), translated labels. */
+  sources: readonly ChatEditorOption[];
   /** Contract live values, translated labels. */
   params: readonly ChatEditorParam[];
   /** The host contract the tree is written against. */

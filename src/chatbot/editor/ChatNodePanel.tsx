@@ -5,7 +5,7 @@
  * @fileoverview Edit panel of one step
  * @description Everything of the selected step: its texts in every language, its links (next,
  * on error), its settings per kind (action, lookup and level, answer key and length, "waits for
- * typing"), its buttons (label, meaning, target, who sees it, order, add, remove), start point,
+ * typing"), its buttons (label, meaning, target, who sees it, order, add, remove), the levels it welcomes,
  * removal (refused while referenced, or with the references cleared). Edits go to the editor
  * store's draft.
  *
@@ -27,6 +27,13 @@ import {
   Switch,
   Text,
 } from '@donotdev/components';
+import {
+  AI_TIERS,
+  CHAT_CARDS_MAX,
+  CHAT_GENERATE,
+  CHAT_PROPOSE,
+  CHAT_TEXT_WORDINGS_MAX,
+} from '@donotdev/core';
 import type { ChatNode, ChatTreeDocument } from '@donotdev/core';
 
 import { getNodeTextUses } from '../document';
@@ -55,16 +62,16 @@ function referenceLabel(
   ctx: ChatEditorContext
 ): string {
   switch (ref.kind) {
-    case 'root':
-      return ctx.t('chatbotEditor.references.root', {
-        position: ref.index + 1,
+    case 'welcome':
+      return ctx.t('chatbotEditor.references.welcome', {
+        level: ctx.t(`chatbotEntities.options.audience.${ref.level}`),
       });
     case 'node':
       return ctx.t('chatbotEditor.references.node', { node: ref.nodeId });
     case 'intent':
       return ctx.t('chatbotEditor.references.intent', { id: ref.intentId });
-    case 'freeText':
-      return ctx.t('chatbotEditor.references.freeText');
+    case 'fallback':
+      return ctx.t('chatbotEditor.references.fallback');
   }
 }
 
@@ -104,8 +111,8 @@ export function ChatNodePanel({
   const references = findNodeReferences(tree, nodeId).filter(
     (ref) => !(ref.kind === 'node' && ref.nodeId === nodeId)
   );
-  const rootIndexes = tree.roots.flatMap((root, index) =>
-    root.node === nodeId ? [index] : []
+  const welcomes = references.flatMap((ref) =>
+    ref.kind === 'welcome' ? [referenceLabel(ref, ctx)] : []
   );
   const set = (next: ChatNode) => editor().setNode(nodeId, next);
 
@@ -125,10 +132,36 @@ export function ChatNodePanel({
     />
   );
 
-  /** A node line: its text, then who sees it (the engine leaves it out for the others). */
+  /**
+   * A node line: its text, its other wordings (the engine says one at random, never twice in a
+   * row), then who sees it (the engine leaves it out for the others).
+   */
   const lineEditor = (use: ChatTextUse, line: number) => (
     <Stack key={`line:${line}:${use.text.key}`} gap="tight">
       {textEditor(use, roleLabel(use, ctx))}
+      {uses
+        .filter((alt) => alt.role === 'alt' && alt.line === line)
+        .map((alt) => (
+          <Stack key={`alt:${line}:${alt.text.key}`} gap="tight">
+            {textEditor(alt, roleLabel(alt, ctx))}
+            <Button
+              variant="ghost"
+              intent="remove"
+              onClick={() => editor().removeTextWording(nodeId, line, alt.text.key)}
+            >
+              {t('chatbotEditor.wording.remove')}
+            </Button>
+          </Stack>
+        ))}
+      {(use.text.alt?.length ?? 0) + 1 < CHAT_TEXT_WORDINGS_MAX ? (
+        <Button
+          variant="outline"
+          intent="add"
+          onClick={() => editor().addTextWording(nodeId, line)}
+        >
+          {t('chatbotEditor.wording.add')}
+        </Button>
+      ) : null}
       <ChatConditionEditor
         key={`${nodeId}:line:${line}`}
         label={t('chatbotEditor.lineAudience')}
@@ -140,6 +173,25 @@ export function ChatNodePanel({
       />
     </Stack>
   );
+
+  /** An instruction line or a source of a generate step, and its remove button. */
+  const generateTextEditor = (use: ChatTextUse) => {
+    const part = use.role === 'source' ? 'sources' : 'instructions';
+    return (
+      <Stack key={`${use.role}:${use.text.key}`} gap="tight">
+        {textEditor(use, roleLabel(use, ctx))}
+        <Button
+          variant="ghost"
+          intent="remove"
+          onClick={() => editor().removeGenerateText(nodeId, part, use.text.key)}
+        >
+          {part === 'sources'
+            ? t('chatbotEditor.node.removeSource')
+            : t('chatbotEditor.node.removeInstruction')}
+        </Button>
+      </Stack>
+    );
+  };
 
   const nextSelect = (
     label: string,
@@ -170,13 +222,6 @@ export function ChatNodePanel({
               false,
               (next) => set({ ...node, next })
             )}
-            <Switch
-              checked={node.awaitsTyping === true}
-              onCheckedChange={(checked) =>
-                set({ ...node, awaitsTyping: checked || undefined })
-              }
-              label={t('chatbotEditor.awaitsTyping')}
-            />
           </>
         );
       case 'action':
@@ -190,6 +235,12 @@ export function ChatNodePanel({
               options={[...ctx.actions]}
               onValueChange={(action) => set({ ...node, action })}
             />
+            {/* The title of the button the engine shows for this step (edited with the texts). */}
+            {!node.label && (
+              <Button variant="outline" intent="add" onClick={() => editor().addActionLabel(nodeId)}>
+                {t('chatbotEditor.node.addLabel')}
+              </Button>
+            )}
             {nextSelect(
               t('chatbotEditor.node.next'),
               node.next,
@@ -197,13 +248,6 @@ export function ChatNodePanel({
               (next) => set({ ...node, next })
             )}
           </>
-        );
-      case 'ask':
-        return nextSelect(
-          t('chatbotEditor.node.next'),
-          node.next,
-          true,
-          (next) => set({ ...node, next: next ?? '' })
         );
       case 'prompt':
         return (
@@ -216,16 +260,16 @@ export function ChatNodePanel({
                 set({ ...node, answer: event.currentTarget.value.trim() })
               }
             />
-            <Input
-              key={`max:${nodeId}`}
-              type="number"
-              min={1}
-              label={t('chatbotEditor.node.maxLength')}
-              defaultValue={String(node.maxLength)}
-              onBlur={(event) =>
-                set({ ...node, maxLength: Number(event.currentTarget.value) })
-              }
-            />
+            {/* A stored prompt can lack its intent (the type requires it): add its key here. */}
+            {!node.intent?.key && (
+              <Button
+                variant="outline"
+                intent="add"
+                onClick={() => editor().addPromptIntent(nodeId)}
+              >
+                {t('chatbotEditor.node.addIntent')}
+              </Button>
+            )}
             {nextSelect(t('chatbotEditor.node.next'), node.next, true, (next) =>
               set({ ...node, next: next ?? '' })
             )}
@@ -263,8 +307,107 @@ export function ChatNodePanel({
             {nextSelect(
               t('chatbotEditor.node.onError'),
               node.onError,
-              true,
-              (onError) => set({ ...node, onError: onError ?? '' })
+              false,
+              (onError) => set({ ...node, onError })
+            )}
+          </>
+        );
+      case 'propose':
+        return (
+          <>
+            <Select
+              label={t('chatbotEditor.node.source')}
+              required
+              value={node.source || undefined}
+              placeholder={t('chatbotEditor.chooseSource')}
+              options={[...ctx.sources]}
+              onValueChange={(source) => set({ ...node, source })}
+            />
+            <Input
+              key={`cut:${nodeId}`}
+              type="number"
+              min={0}
+              max={CHAT_PROPOSE.CUT_MAX}
+              label={t('chatbotEditor.node.cut')}
+              defaultValue={String(node.cut ?? CHAT_PROPOSE.CUT_DEFAULT)}
+              onBlur={(event) => set({ ...node, cut: Number(event.currentTarget.value) })}
+            />
+            <Input
+              key={`most:${nodeId}`}
+              type="number"
+              min={1}
+              max={CHAT_CARDS_MAX}
+              label={t('chatbotEditor.node.max')}
+              defaultValue={String(node.max ?? CHAT_PROPOSE.MAX_DEFAULT)}
+              onBlur={(event) => set({ ...node, max: Number(event.currentTarget.value) })}
+            />
+            {nextSelect(
+              t('chatbotEditor.node.noneNext'),
+              node.noneNext,
+              false,
+              (noneNext) => set({ ...node, noneNext })
+            )}
+            {nextSelect(
+              t('chatbotEditor.node.onError'),
+              node.onError,
+              false,
+              (onError) => set({ ...node, onError })
+            )}
+          </>
+        );
+      case 'generate':
+        return (
+          <>
+            {/* Instruction lines and sources are texts (above, each with its remove button); add one more of each here. */}
+            <Button
+              variant="outline"
+              intent="add"
+              onClick={() => editor().addGenerateText(nodeId, 'instructions')}
+            >
+              {t('chatbotEditor.node.addInstruction')}
+            </Button>
+            <Button
+              variant="outline"
+              intent="add"
+              onClick={() => editor().addGenerateText(nodeId, 'sources')}
+            >
+              {t('chatbotEditor.node.addSource')}
+            </Button>
+            <Select
+              label={t('chatbotEditor.node.tier')}
+              required
+              value={node.tier}
+              options={Object.values(AI_TIERS).map(({ id }) => ({
+                value: id,
+                label: t(`chatbotEditor.tier.${id}`),
+              }))}
+              onValueChange={(tier) => {
+                const picked = Object.values(AI_TIERS).find(({ id }) => id === tier);
+                if (picked) set({ ...node, tier: picked.id });
+              }}
+            />
+            <Input
+              key={`maxTokens:${nodeId}`}
+              type="number"
+              min={1}
+              max={CHAT_GENERATE.MAX_TOKENS}
+              label={t('chatbotEditor.node.maxTokens')}
+              defaultValue={String(node.maxTokens ?? CHAT_GENERATE.MAX_TOKENS)}
+              onBlur={(event) =>
+                set({ ...node, maxTokens: Number(event.currentTarget.value) })
+              }
+            />
+            {nextSelect(
+              t('chatbotEditor.node.next'),
+              node.next,
+              false,
+              (next) => set({ ...node, next })
+            )}
+            {nextSelect(
+              t('chatbotEditor.node.onError'),
+              node.onError,
+              false,
+              (onError) => set({ ...node, onError })
             )}
           </>
         );
@@ -284,30 +427,24 @@ export function ChatNodePanel({
         <Text variant="muted">{t(`chatbotEditor.kind.${node.kind}`)}</Text>
       </Stack>
 
-      {rootIndexes.length > 0 ? (
-        <Text level="small">
-          {rootIndexes
-            .map((index) =>
-              t('chatbotEditor.roots.position', { position: index + 1 })
-            )
-            .join(' · ')}
-        </Text>
-      ) : (
-        <Button variant="outline" onClick={() => editor().addRoot(nodeId)}>
-          {t('chatbotEditor.roots.add')}
-        </Button>
-      )}
+      {welcomes.length > 0 && <Text level="small">{welcomes.join(' · ')}</Text>}
 
       <Separator />
       <Text as="h4" weight="semibold">
         {t('chatbotEditor.node.texts')}
       </Text>
       {uses
-        .filter((use) => use.choiceId === undefined)
+        .filter(
+          (use) =>
+            use.choiceId === undefined &&
+            !(use.role === 'alt' && use.line !== undefined)
+        )
         .map((use) =>
-          use.line === undefined
-            ? textEditor(use, roleLabel(use, ctx))
-            : lineEditor(use, use.line)
+          use.line !== undefined
+            ? lineEditor(use, use.line)
+            : node.kind === 'generate'
+              ? generateTextEditor(use)
+              : textEditor(use, roleLabel(use, ctx))
         )}
       {uses.length === 0 && (
         <Text level="small" variant="muted">

@@ -34,8 +34,8 @@ export type ChatFlowNodeData = {
   nodeId: string;
   kind: ChatNodeKind;
   kindLabel: string;
-  /** Start-point labels (`Start 1`, with who it applies to). */
-  roots: string[];
+  /** The levels it welcomes (`ChatTree.welcome`), translated. */
+  welcomes: string[];
   /** The step's texts in the chosen language (missing ones already replaced by a notice). */
   lines: { text: string; missing: boolean; audience?: string }[];
   /** Action / lookup name and level, or the "waits for typing" note. */
@@ -95,11 +95,11 @@ export function ChatFlowNode({ data, selected }: NodeProps<ChatFlowNodeType>) {
     >
       <Handle type="target" position={Position.Top} isConnectable={false} />
       <Stack gap="tight">
-        {data.roots.length > 0 && (
+        {data.welcomes.length > 0 && (
           <Stack direction="row" gap="tight" wrap="wrap">
-            {data.roots.map((root) => (
-              <Badge key={root} variant="primary" as="span">
-                {root}
+            {data.welcomes.map((welcome) => (
+              <Badge key={welcome} variant="primary" as="span">
+                {welcome}
               </Badge>
             ))}
           </Stack>

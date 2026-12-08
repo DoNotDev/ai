@@ -5,13 +5,12 @@
  * @fileoverview Chat text field
  * @description Uncontrolled textarea that grows with its text (up to five lines, then scrolls;
  * no scrollbar before that), sized when it appears (the placeholder is never clipped), and a
- * character counter shown once the text nears its limit. Two looks: a form field (forms), or the
- * typing bar's pill (`pill`: fully rounded, no border of its own, one focus ring on the pill,
- * `leading` controls inside it, `trailing` controls outside it, WhatsApp-like). Only the counter,
- * the "filled" flag and the pill's focus live in React state; the value stays in the DOM and is
- * read at submit time.
+ * character counter shown once the text nears its limit. The typing bar's pill: fully rounded, no
+ * border of its own, one focus ring on the pill, `trailing` controls outside it, WhatsApp-like.
+ * Only the counter, the "filled" flag and the pill's focus live in React state; the value stays in
+ * the DOM and is read at send time.
  *
- * @version 0.3.0
+ * @version 0.4.0
  * @since 0.3.3
  * @author AMBROISE PARK Consulting
  */
@@ -30,15 +29,10 @@ const COUNTER_FROM = 0.8;
 const MAX_HEIGHT =
   'calc(5 * var(--line-height) * var(--font-size-input) + 2 * var(--gap-sm))';
 
-/** Form field: grows with its text, never dragged by hand, no scrollbar before five lines. */
-const textareaStyle = {
-  resize: 'none',
-  maxHeight: MAX_HEIGHT,
-  overflowY: 'hidden',
-  borderRadius: 'var(--radius-interactive)',
-} as const;
-
-/** Typing bar field: bare (the pill draws the surface), one line high when empty. */
+/**
+ * Typing bar field: bare (the pill draws the surface), one line high when empty, grows with its
+ * text, never dragged by hand, no scrollbar before five lines.
+ */
 const pillTextareaStyle = {
   resize: 'none',
   maxHeight: MAX_HEIGHT,
@@ -70,14 +64,6 @@ const pillFocusedStyle = {
   boxShadow: 'var(--shadow-focus)',
 } as const;
 
-/** Controls inside the pill (attach), centred on its one-line height. */
-const leadingStyle = {
-  display: 'flex',
-  alignItems: 'center',
-  minHeight: 'var(--touch-target)',
-  flex: '0 0 auto',
-} as const;
-
 /**
  * Fits the textarea's height to its content (`maxHeight` caps it; past that it scrolls, and
  * only then shows a scrollbar).
@@ -92,7 +78,7 @@ function fitHeight(field: HTMLTextAreaElement) {
 
 /** Props of {@link ChatTextField}. */
 export interface ChatTextFieldProps {
-  /** Field name (form field id). */
+  /** Field name. */
   name: string;
   /** Accessible name (already translated). */
   label: string;
@@ -103,10 +89,6 @@ export interface ChatTextFieldProps {
   disabled?: boolean;
   /** Focus target marker for the panel's focus management. */
   focusTarget?: boolean;
-  /** The typing bar's pill look (rounded surface, no border, one focus ring). Default false. */
-  pill?: boolean;
-  /** Pill only: controls inside the pill, before the text (e.g. attach). */
-  leading?: ReactNode;
   /** Controls beside the field, aligned with its last line (e.g. the round send button). */
   trailing?: ReactNode;
   /** Called only when the field turns empty or non-empty. */
@@ -133,8 +115,6 @@ export function ChatTextField({
   rows = 1,
   disabled,
   focusTarget,
-  pill = false,
-  leading,
   trailing,
   onFilledChange,
   onFocusLost,
@@ -172,18 +152,18 @@ export function ChatTextField({
     <Textarea
       ref={setRefs}
       name={name}
-      bare={pill || undefined}
+      bare
       aria-label={label}
       aria-describedby={showCounter ? counterId : undefined}
       placeholder={placeholder}
       maxLength={maxLength}
       rows={rows}
       disabled={disabled}
-      style={pill ? pillTextareaStyle : textareaStyle}
+      style={pillTextareaStyle}
       data-chat-focus={focusTarget ? '' : undefined}
       onKeyDown={onKeyDown}
-      onFocus={pill ? () => setFocused(true) : undefined}
-      onBlur={pill ? () => setFocused(false) : undefined}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
       onInput={(event) => {
         const element = event.currentTarget;
         fitHeight(element);
@@ -197,20 +177,15 @@ export function ChatTextField({
     />
   );
 
-  const shown = pill ? (
-    <div style={focused && !disabled ? pillFocusedStyle : pillStyle}>
-      {leading ? <span style={leadingStyle}>{leading}</span> : null}
-      {field}
-    </div>
-  ) : (
-    field
+  const shown = (
+    <div style={focused && !disabled ? pillFocusedStyle : pillStyle}>{field}</div>
   );
 
   return (
     <Stack gap="none">
       {trailing ? (
         <Stack direction="row" gap="tight" align="end">
-          {pill ? shown : <Stack flex={1}>{shown}</Stack>}
+          {shown}
           {trailing}
         </Stack>
       ) : (

@@ -37,14 +37,14 @@ const fixture: ChatTreeDocument = {
   version: 0,
   tree: {
     version: 1,
-    roots: [{ node: 'menu' }],
+    welcome: { public: 'menu' },
     nodes: {
       menu: {
         kind: 'menu',
         text: { key: 'menu.title' },
         choices: [{ id: 'a', label: { key: 'menu.a' }, next: 'hello' }],
       },
-      hello: { kind: 'message', text: { key: 'hello', params: { name: 'x' } } },
+      hello: { kind: 'message', text: { key: 'hello', params: { name: 'x' } }, next: 'menu' },
     },
   },
   messages: {
@@ -243,7 +243,7 @@ describe('chat tree editor store', () => {
 
   it('blocks publishing while the draft has problems', async () => {
     state().open(fixture, fixture);
-    state().addNode('ask1', 'ask'); // no target, no texts
+    state().addNode('p1', 'prompt'); // no target, no texts
     expect(await state().publish(contract)).toBeNull();
     expect(state().error).toBe('invalid');
     expect(storage.publishChatDocument).not.toHaveBeenCalled();

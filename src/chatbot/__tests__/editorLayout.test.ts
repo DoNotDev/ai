@@ -7,7 +7,7 @@ const t = (key: string) => ({ key });
 
 const tree: ChatTree = {
   version: 1,
-  roots: [{ node: 'start' }],
+  welcome: { public: 'start' },
   nodes: {
     start: {
       kind: 'menu',
@@ -37,7 +37,7 @@ describe('layoutChatTree', () => {
       { target: 'start', via: 'onError' },
     ]);
     expect(
-      getNodeLinks({ kind: 'ask', fields: [], submit: t('s'), next: '' })
+      getNodeLinks({ kind: 'prompt', answer: 'a', intent: t('i'), next: '' })
     ).toEqual([]);
     expect(getNodeLinks(tree.nodes.start!).map((link) => link.via)).toEqual([
       'choice:a',
@@ -45,7 +45,7 @@ describe('layoutChatTree', () => {
     ]);
   });
 
-  it('layers by breadth-first depth from the roots, cycles included', () => {
+  it('layers by breadth-first depth from the welcome steps, cycles included', () => {
     const { depth, positions } = layoutChatTree(tree, {
       nodeWidth: 100,
       gap: 10,

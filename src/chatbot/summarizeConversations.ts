@@ -3,8 +3,8 @@
 /**
  * @fileoverview Conversation statistics
  * @description Conversations computed from their stored turns (`chatConversationsFromTurns`:
- * no derived table), then pure figures over them: how they ended, CSAT and its comments, rated
- * answers, model cost, and the same outcome counts by audience (`role/tier`), device, entry and
+ * no derived table), then pure figures over them: how they ended, the 👍 / 👎 ratings of their
+ * answers, model cost, and the same outcome counts by audience, device, entry and
  * tree version. A conversation whose `outcome` is `action` counts as a hand-off when its action is
  * one of the app's `handoffActions` (the contract's actions flagged `handoff`). No React, no I/O.
  *
@@ -13,12 +13,9 @@
  * @author AMBROISE PARK Consulting
  */
 
-import { CHAT_CSAT_POOR_MAX, CHAT_CSAT_SCORES } from '@donotdev/core';
-import type {
-  ChatCsatScore,
-  ChatStoredConversation,
-  ChatStoredTurn,
-} from '@donotdev/core';
+import type { ChatStoredConversation, ChatStoredTurn } from '@donotdev/core';
+
+import { latestChatRatings } from './summarizeTurns';
 
 /** The first non-null value of a field over turns in `seq` order. */
 const firstOf = <T>(
@@ -35,11 +32,14 @@ const firstOf = <T>(
 /**
  * The bot's conversations from their stored turns (any order, one turn per conversation and
  * `seq`), newest last activity first. Per conversation: tree version (the latest), audience
- * (`role/tier`), language, entry, device, first page and login of its first turns, first and last
- * instants, turn and typed-message counts, model cost, latest CSAT score and comment.
- * **Outcome rule (the only one):** an action ran: `action`,
- * `outcomeAction` = the latest action that ran; else a bot turn with `ended` exists or a CSAT
- * score was given: `answered`; else `abandoned`. A conversation started before the first turn
+ * level, language, entry, device, first page and login of its first turns, first and last
+ * instants, turn and typed-message counts, model cost, answers of the conversation rated 👍 / 👎
+ * (the latest rating of each rated answer, also when given in a later conversation from its
+ * History). **Outcome rule (the only one):** an action ran: `action`, `outcomeAction` =
+ * the latest action that ran; else a bot answer follows a visitor input (a pick, a typed
+ * message): `answered`; else `abandoned`. A conversation is one thread: it never ends by itself and
+ * spans every turn under its id until the visitor presses « New » or the audience changes (the
+ * next one gets a new id). A conversation started before the first turn
  * read counts from the turns read.
  *
  * @param turns - Stored turns (`readChatTurns`)
@@ -54,6 +54,13 @@ export function chatConversationsFromTurns(
     if (list) list.push(turn);
     else byConversation.set(turn.conversationId, [turn]);
   }
+  /** Latest rating of each answer, counted in the conversation of the rated answer (D8). */
+  const ratedByConversation = new Map<string, Array<'up' | 'down' | null>>();
+  for (const { conversationId, rating } of latestChatRatings(turns).values()) {
+    const list = ratedByConversation.get(conversationId);
+    if (list) list.push(rating);
+    else ratedByConversation.set(conversationId, [rating]);
+  }
   const conversations: ChatStoredConversation[] = [];
   for (const [conversationId, unsorted] of byConversation) {
     const list = [...unsorted].sort((a, b) => a.seq - b.seq);
@@ -61,33 +68,40 @@ export function chatConversationsFromTurns(
     const last = list[list.length - 1];
     if (!first || !last) continue;
     let typedCount = 0;
-    let ended = false;
     let costUsd = 0;
     let treeVersion: number | null = null;
     let outcomeAction: string | null = null;
-    let csatScore: ChatCsatScore | null = null;
-    let csatComment: string | null = null;
+    /** A visitor input happened (pick, typed text; not a rating). */
+    let asked = false;
+    let answered = false;
     for (const turn of list) {
       if (turn.actor === 'user' && turn.input?.text !== undefined) typedCount += 1;
-      if (turn.ended) ended = true;
+      // A rating is not an input (counted in the rated answer's conversation, ratedByConversation).
+      if (
+        turn.actor === 'user' &&
+        turn.input?.ratedSeq === undefined &&
+        turn.input?.csat === undefined &&
+        (turn.input?.choiceId !== undefined ||
+          turn.input?.answers !== undefined ||
+          turn.input?.text !== undefined)
+      ) {
+        asked = true;
+      } else if (turn.actor === 'bot' && asked) {
+        answered = true;
+      }
       if (typeof turn.cost?.usd === 'number') costUsd += turn.cost.usd;
       if (turn.treeVersion !== undefined)
         treeVersion = Math.max(treeVersion ?? 0, turn.treeVersion);
       for (const output of turn.outputs ?? []) {
         if (output.type === 'action') outcomeAction = output.action;
       }
-      if (turn.input?.csat) {
-        csatScore = turn.input.csat.score;
-        csatComment = turn.input.csat.comment ?? null;
-      }
     }
-    const role = firstOf(list, (turn) => turn.role);
-    const tier = firstOf(list, (turn) => turn.tier);
+    const rated = ratedByConversation.get(conversationId) ?? [];
     conversations.push({
       conversationId,
       tenantId: first.tenantId,
       treeVersion,
-      audience: role !== null && tier !== null ? `${role}/${tier}` : null,
+      audience: firstOf(list, (turn) => turn.audience),
       language: firstOf(list, (turn) => turn.language),
       channel: first.channel,
       entry: firstOf(list, (turn) => turn.entry),
@@ -98,14 +112,10 @@ export function chatConversationsFromTurns(
       turnCount: list.length,
       typedCount,
       outcome:
-        outcomeAction !== null
-          ? 'action'
-          : ended || csatScore !== null
-            ? 'answered'
-            : 'abandoned',
+        outcomeAction !== null ? 'action' : answered ? 'answered' : 'abandoned',
       outcomeAction,
-      csatScore,
-      csatComment,
+      ratingsUp: rated.filter((r) => r === 'up').length,
+      ratingsDown: rated.filter((r) => r === 'down').length,
       costUsd,
       userId: first.userId,
     });
@@ -117,11 +127,11 @@ export function chatConversationsFromTurns(
 export interface ChatConversationsSummaryOptions {
   /** Actions that hand the visitor to a person: an `action` outcome with one of these is a hand-off. */
   handoffActions?: readonly string[];
-  /** Most CSAT comments listed (poor ratings first, then newest first). Default 50. */
-  commentLimit?: number;
+  /** Most conversations listed in `ratings.downConversations` (newest first). Default 50. */
+  downLimit?: number;
 }
 
-const DEFAULT_COMMENT_LIMIT = 50;
+const DEFAULT_DOWN_LIMIT = 50;
 
 /** Outcome counts of a group of conversations. */
 export interface ChatOutcomeCounts {
@@ -137,31 +147,25 @@ export interface ChatOutcomeBreakdownRow extends ChatOutcomeCounts {
   key: string | null;
 }
 
-/** A comment a visitor left with the conversation's final CSAT score. */
-export interface ChatCsatComment {
+/** A conversation with at least one answer rated 👎 (the visitor's next message usually says why). */
+export interface ChatDownConversation {
   conversationId: string;
   /** ISO timestamp of the conversation's last turn. */
   at: string;
-  score: ChatCsatScore;
-  comment: string;
-  /** The score is poor (up to `CHAT_CSAT_POOR_MAX`): the comment says what went wrong. */
-  poor: boolean;
+  /** Answers rated 👎. */
+  down: number;
 }
 
 /** Figures of {@link summarizeChatConversations}. */
 export interface ChatConversationsSummary extends ChatOutcomeCounts {
   /**
-   * End ratings (1-3), latest of each rated conversation. `comments`: poor ratings first (what
-   * went wrong: the point of the rating), then newest first.
+   * Answers rated 👍 (`up`) / 👎 (`down`) over the conversations (latest rating of each answer),
+   * and the conversations with a 👎, newest first.
    */
-  csat: {
-    count: number;
-    average: number | null;
-    /** Rated conversations per score. */
-    scores: Record<ChatCsatScore, number>;
-    /** Conversations rated poor (up to `CHAT_CSAT_POOR_MAX`). */
-    poor: number;
-    comments: ChatCsatComment[];
+  ratings: {
+    up: number;
+    down: number;
+    downConversations: ChatDownConversation[];
   };
   costUsd: number;
   by: {
@@ -185,8 +189,8 @@ const emptyCounts = (): ChatOutcomeCounts => ({
  * Figures over the conversations of a period.
  *
  * @param conversations - Conversations (`chatConversationsFromTurns`)
- * @param options - Hand-off actions, comment limit
- * @returns Outcome counts, CSAT, cost, breakdowns (largest group first)
+ * @param options - Hand-off actions, 👎 list size
+ * @returns Outcome counts, ratings, cost, breakdowns (largest group first)
  */
 export function summarizeChatConversations(
   conversations: readonly ChatStoredConversation[],
@@ -200,13 +204,9 @@ export function summarizeChatConversations(
     entry: new Map<string | null, ChatOutcomeCounts>(),
     version: new Map<string | null, ChatOutcomeCounts>(),
   };
-  const comments: ChatCsatComment[] = [];
-  let csatCount = 0;
-  let csatSum = 0;
-  let poor = 0;
-  const scores = Object.fromEntries(
-    CHAT_CSAT_SCORES.map((score) => [score, 0])
-  ) as Record<ChatCsatScore, number>;
+  const downConversations: ChatDownConversation[] = [];
+  let up = 0;
+  let down = 0;
   let costUsd = 0;
 
   for (const c of conversations) {
@@ -231,21 +231,14 @@ export function summarizeChatConversations(
       counts.conversations += 1;
       counts[outcome] += 1;
     }
-    if (c.csatScore !== null) {
-      const isPoor = c.csatScore <= CHAT_CSAT_POOR_MAX;
-      csatCount += 1;
-      csatSum += c.csatScore;
-      scores[c.csatScore] += 1;
-      if (isPoor) poor += 1;
-      if (c.csatComment !== null) {
-        comments.push({
-          conversationId: c.conversationId,
-          at: c.lastAt,
-          score: c.csatScore,
-          comment: c.csatComment,
-          poor: isPoor,
-        });
-      }
+    up += c.ratingsUp;
+    down += c.ratingsDown;
+    if (c.ratingsDown > 0) {
+      downConversations.push({
+        conversationId: c.conversationId,
+        at: c.lastAt,
+        down: c.ratingsDown,
+      });
     }
     costUsd += c.costUsd;
   }
@@ -254,18 +247,17 @@ export function summarizeChatConversations(
     [...map.entries()]
       .map(([key, counts]) => ({ key, ...counts }))
       .sort((a, b) => b.conversations - a.conversations);
-  comments.sort(
-    (a, b) => Number(b.poor) - Number(a.poor) || b.at.localeCompare(a.at)
-  );
+  downConversations.sort((a, b) => b.at.localeCompare(a.at));
 
   return {
     ...total,
-    csat: {
-      count: csatCount,
-      average: csatCount === 0 ? null : csatSum / csatCount,
-      scores,
-      poor,
-      comments: comments.slice(0, options.commentLimit ?? DEFAULT_COMMENT_LIMIT),
+    ratings: {
+      up,
+      down,
+      downConversations: downConversations.slice(
+        0,
+        options.downLimit ?? DEFAULT_DOWN_LIMIT
+      ),
     },
     costUsd,
     by: {

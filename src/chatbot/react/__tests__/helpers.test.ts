@@ -1,20 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { BREAKPOINT_THRESHOLDS } from '@donotdev/core';
-import type { ChatAskField } from '@donotdev/core';
 
 import type { ChatEngineState, ChatMessage } from '../../types';
 import {
   CHAT_PACE,
   COMPACT_QUERY,
-  buildAnswers,
   getPaceDelay,
   getRevealTimes,
   getShownCount,
-  changedFacts,
   getActiveMessageId,
-  getLatestLiveMessageId,
+  getChoicePicks,
   getAnnouncement,
-  isFormComplete,
+  isWelcomeState,
   sameFacts,
   splitLinks,
   buildTranscript,
@@ -23,23 +20,6 @@ import {
   getTicks,
   transcriptFileName,
 } from '../helpers';
-
-const fields: ChatAskField[] = [
-  {
-    id: 'concern',
-    kind: 'single',
-    label: { key: 'c' },
-    options: [{ value: 'dry', label: { key: 'dry' } }],
-    required: true,
-  },
-  {
-    id: 'tags',
-    kind: 'multi',
-    label: { key: 't' },
-    options: [{ value: 'a', label: { key: 'a' } }],
-  },
-  { id: 'note', kind: 'text', label: { key: 'n' }, maxLength: 10 },
-];
 
 const msg = (
   id: string,
@@ -56,22 +36,6 @@ const stateOf = (over: Partial<ChatEngineState>): ChatEngineState => ({
   canType: false,
   conversationId: 'c1',
   ...over,
-});
-
-describe('isFormComplete', () => {
-  it('requires required fields only', () => {
-    expect(isFormComplete(fields, {})).toBe(false);
-    expect(isFormComplete(fields, { concern: 'dry' })).toBe(true);
-    expect(isFormComplete(fields, { concern: '  ' })).toBe(false);
-  });
-});
-
-describe('buildAnswers', () => {
-  it('keeps filled fields, trims text, drops empties', () => {
-    expect(
-      buildAnswers(fields, { concern: 'dry', tags: [], note: '  hi ' })
-    ).toEqual({ concern: 'dry', note: 'hi' });
-  });
 });
 
 describe('getActiveMessageId', () => {
@@ -122,11 +86,6 @@ describe('facts comparison', () => {
     expect(sameFacts({ a: 1 }, { a: 2 })).toBe(false);
     expect(sameFacts({ a: 1 }, { a: 1, b: 2 })).toBe(false);
   });
-  it('detects a change of watched facts only', () => {
-    expect(changedFacts(['a'], { a: 1, b: 1 }, { a: 1, b: 2 })).toBe(false);
-    expect(changedFacts(['a'], { a: 1 }, { a: 2 })).toBe(true);
-    expect(changedFacts(['a'], {}, { a: null })).toBe(false);
-  });
 });
 
 describe('splitLinks', () => {
@@ -146,21 +105,15 @@ describe('buildTranscript', () => {
   const tt = (text: { key: string }) => `<${text.key}>`;
   const labels = { tt, botName: 'Bot', youName: 'You', results: (n: number) => `${n} results`, time: () => '10:00' };
 
-  it('one line per text, typed message, result list and submitted answer (option labels)', () => {
+  it('one line per text, typed message and result list', () => {
     const messages: ChatMessage[] = [
       { id: '1', actor: 'bot', nodeId: 'menu', at: 'a', outputs: [{ type: 'text', text: { key: 'hi' } }, { type: 'choices', nodeId: 'menu', choices: [] }] },
       { id: '2', actor: 'user', nodeId: 'menu', at: 'b', outputs: [{ type: 'userText', value: 'dry skin' }] },
-      {
-        id: '3', actor: 'bot', nodeId: 'ask', at: 'c',
-        outputs: [{ type: 'form', nodeId: 'ask', submit: { key: 's' }, fields: [{ id: 'skin', kind: 'multi', label: { key: 'skin' }, options: [{ value: 'dry', label: { key: 'dry' } }] }] }],
-      },
-      { id: '4', actor: 'user', nodeId: 'ask', at: 'd', outputs: [] },
       { id: '5', actor: 'bot', nodeId: 'res', at: 'e', outputs: [{ type: 'cards', kind: 'product', items: [{}, {}] }, { type: 'action', action: 'x' }] },
     ];
-    expect(buildTranscript(messages, { ask: { skin: ['dry'] } }, labels).split('\n')).toEqual([
+    expect(buildTranscript(messages, labels).split('\n')).toEqual([
       '[10:00] Bot: <hi>',
       '[10:00] You: dry skin',
-      '[10:00] You: <skin>: <dry>',
       '[10:00] Bot: 2 results',
     ]);
   });
@@ -170,7 +123,7 @@ describe('WhatsApp transcript layout', () => {
   const text = (key: string) => [{ type: 'text' as const, text: { key } }];
   const at = (iso: string, m: ChatMessage): ChatMessage => ({ ...m, at: iso });
 
-  it('groups consecutive messages of one sender; a new sender or a new day starts a group', () => {
+  it('groups consecutive messages of one sender; a new sender starts a group; no day pills', () => {
     const messages = [
       at('2026-11-29T10:00:00', msg('1', 'bot', 'a', text('hi'))),
       at('2026-11-30T10:00:00', msg('2', 'bot', 'a', text('menu'))),
@@ -183,14 +136,14 @@ describe('WhatsApp transcript layout', () => {
       at('2026-11-30T10:02:00', msg('8', 'bot', 'e', text('answer'))),
     ];
     expect(getMessageLayouts(messages)).toEqual([
-      { newDay: true, groupStart: true },
-      { newDay: true, groupStart: true },
-      { newDay: false, groupStart: false },
+      { groupStart: true },
+      { groupStart: false },
+      { groupStart: false },
       null,
-      { newDay: false, groupStart: false },
-      { newDay: false, groupStart: true },
-      { newDay: false, groupStart: false },
-      { newDay: false, groupStart: true },
+      { groupStart: false },
+      { groupStart: true },
+      { groupStart: false },
+      { groupStart: true },
     ]);
   });
 
@@ -209,33 +162,65 @@ describe('WhatsApp transcript layout', () => {
     expect([1, 3, 4, 10, 11].map(getChoiceLayout)).toEqual(['buttons', 'buttons', 'list', 'list', 'list']);
   });
 
-  it('a rating follow-up never takes the live menu', () => {
-    const menu = msg('m', 'bot', 'menu', [{ type: 'choices', nodeId: 'menu', choices: [] }]);
-    const followUp: ChatMessage = { ...msg('f', 'bot', 'menu', text('ai:chatbot.csat.question')), followUp: { kind: 'csat' } };
-    expect(
-      getActiveMessageId(stateOf({ status: 'waiting', currentNodeId: 'menu', messages: [menu, followUp] }))
-    ).toBe('m');
+});
+
+describe('getChoicePicks', () => {
+  const choices = (nodeId: string, ids: string[]) => [
+    { type: 'choices' as const, nodeId, choices: ids.map((id) => ({ id, label: { key: id } })) },
+  ];
+  const pick = (id: string, nodeId: string, choiceId: string): ChatMessage => ({
+    ...msg(id, 'user', nodeId, [{ type: 'text', text: { key: choiceId } }]),
+    choiceId,
+  });
+
+  it('marks each pick on the latest earlier message of its menu that showed it', () => {
+    const first = msg('m1', 'bot', 'menu', choices('menu', ['a', 'b']));
+    const again = msg('m2', 'bot', 'menu', choices('menu', ['a']));
+    const picks = getChoicePicks([first, pick('p1', 'menu', 'b'), again, pick('p2', 'menu', 'a'), pick('p3', 'menu', 'b')]);
+    expect(picks.get('m1')).toBe('b');
+    expect(picks.get('m2')).toBe('a');
+  });
+
+  it('keeps only the latest pick of a menu (W4: « Change answer », never two ticks)', () => {
+    const menu = msg('m1', 'bot', 'menu', choices('menu', ['yes', 'no']));
+    const picks = getChoicePicks([menu, pick('p1', 'menu', 'yes'), msg('b1', 'bot', 'pro'), pick('p2', 'menu', 'no')]);
+    expect(picks.get('m1')).toBe('no');
+    expect(picks.size).toBe(1);
+  });
+
+  it('a pick naming its menu message (menuMessageId) marks that copy, not the latest copy of the node', () => {
+    const first = msg('m1', 'bot', 'menu', choices('menu', ['yes', 'no']));
+    const second = msg('m2', 'bot', 'menu', choices('menu', ['yes', 'no']));
+    const picks = getChoicePicks([
+      first,
+      { ...pick('p1', 'menu', 'yes'), menuMessageId: 'm1' },
+      second,
+      { ...pick('p2', 'menu', 'no'), menuMessageId: 'm1' },
+    ]);
+    expect(picks.get('m1')).toBe('no');
+    expect(picks.has('m2')).toBe(false);
   });
 });
 
-describe('getLatestLiveMessageId', () => {
-  const text = (key: string) => [{ type: 'text' as const, text: { key } }];
-  const menu = msg('m', 'bot', 'menu', [{ type: 'choices', nodeId: 'menu', choices: [] }]);
-  const csat: ChatMessage = { ...msg('f', 'bot', 'menu', text('ai:chatbot.csat.question')), followUp: { kind: 'csat' } };
-  const later = msg('n', 'bot', 'after', [{ type: 'choices', nodeId: 'after', choices: [] }]);
+describe('isWelcomeState', () => {
+  const welcome = msg('w', 'bot', 'menu', [
+    { type: 'text', text: { key: 'hi' } },
+    { type: 'choices', nodeId: 'menu', choices: [{ id: 'a', label: { key: 'a' } }] },
+  ]);
 
-  it('the follow-up under the live menu is the latest question', () => {
-    expect(getLatestLiveMessageId(stateOf({ status: 'waiting', currentNodeId: 'menu', csat: null, messages: [menu, csat] }))).toBe('f');
+  it('holds before the visitor acts: nothing yet, or bot text and replies only', () => {
+    expect(isWelcomeState([])).toBe(true);
+    expect(isWelcomeState([msg('t', 'bot', 'hello', [{ type: 'text', text: { key: 'hello' } }]), welcome])).toBe(true);
   });
 
-  it('a newer menu supersedes an earlier unanswered follow-up', () => {
-    expect(
-      getLatestLiveMessageId(stateOf({ status: 'waiting', currentNodeId: 'after', csat: null, messages: [menu, csat, later] }))
-    ).toBe('n');
+  it('ends with the first pick or typed message', () => {
+    expect(isWelcomeState([welcome, { ...msg('p', 'user', 'menu'), choiceId: 'a' }])).toBe(false);
+    expect(isWelcomeState([welcome, msg('u', 'user', 'menu', [{ type: 'userText', value: 'hey' }])])).toBe(false);
   });
 
-  it('none while nothing waits', () => {
-    expect(getLatestLiveMessageId(stateOf({ status: 'running', currentNodeId: 'menu', messages: [menu] }))).toBeNull();
+  it('never for content the welcome cannot show', () => {
+    expect(isWelcomeState([msg('k', 'bot', 'res', [{ type: 'cards', kind: 'product', items: [{}] }])])).toBe(false);
+    expect(isWelcomeState([msg('e', 'bot', 'x', [{ type: 'error', text: { key: 'oops' } }])])).toBe(false);
   });
 });
 

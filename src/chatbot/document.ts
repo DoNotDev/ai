@@ -14,7 +14,7 @@
  * @author AMBROISE PARK Consulting
  */
 
-import { CHAT_BUTTON_TITLE_MAX, CHAT_TREE_VERSION } from '@donotdev/core';
+import { CHAT_APP_PARAM, CHAT_BUTTON_TITLE_MAX, CHAT_TREE_VERSION } from '@donotdev/core';
 import type {
   ChatHostContract,
   ChatNode,
@@ -90,8 +90,9 @@ export function chatTenantFromDocument(document: ChatTreeDocument): ChatTenant {
 
 /**
  * The document a bot starts from when nothing is stored (no draft, no published version): no
- * start point, no node, no text, version `0` (never published), namespace = bot id. The editor
- * shows it empty; the first publish stores version 1. The database is the single source of a
+ * welcome step, no node, one `scope` line to write (`scope.1`: what the bot does, required once
+ * the tree takes typed text), no text, version `0` (never published), namespace = bot id. The
+ * editor shows it empty; the first publish stores version 1. The database is the single source of a
  * tree: there is no code-side starting tree.
  *
  * @param bot - Bot id (`appConfig.ai.chatbot.bot`)
@@ -102,7 +103,7 @@ export function createEmptyChatTreeDocument(bot: string): ChatTreeDocument {
     tenantId: bot,
     namespace: bot,
     version: 0,
-    tree: { version: CHAT_TREE_VERSION, roots: [], nodes: {} },
+    tree: { version: CHAT_TREE_VERSION, welcome: {}, nodes: {}, scope: [{ key: 'scope.1' }] },
     messages: {},
   };
 }
@@ -115,13 +116,26 @@ export function createEmptyChatTreeDocument(bot: string): ChatTreeDocument {
 export interface ChatTextUse {
   /** The text (key and runtime params). */
   text: ChatText;
-  /** Owning node; absent for intents. */
+  /** Owning node; absent for tree-level texts (intents, scope, replies). */
   nodeId?: string;
-  /** Owning choice (menu buttons: label and intent). */
+  /** Owning choice (menu buttons: their label). */
   choiceId?: string;
-  /** Part of the node it fills: `text`, `label`, `intent`, `pending`, `submit`, `placeholder`, `field:<id>`, `option:<field>:<value>`. */
+  /** Owning global intent (its `intent`); then there is no `nodeId`. */
+  intentId?: string;
+  /** Owning reply of `tree.replies` (`role: 'reply'`, and its `alt` wordings). */
+  replyId?: string;
+  /**
+   * Part of the node it fills: `text`, `label`, `intent`, `pending`, `placeholder`, a propose
+   * step's `groupText`, `results`, `followUp`, `none`, a generate step's `instructions` (one per line)
+   * and `source` (one per source key), or `alt`: another wording of a said line
+   * (`ChatText.alt`; `text` carries the alt key and the line's params). Tree-level: `intent`,
+   * `scope` (a line of `tree.scope`), `reply` (a line of `tree.replies`), and their `alt`.
+   */
   role: string;
-  /** Node lines (`role: 'text'`): position in the node's `text` (0 for a single text). */
+  /**
+   * Node lines (`role: 'text'`), scope and reply lines, and their `alt` wordings: position in the
+   * list (0 for a single text).
+   */
   line?: number;
 }
 
@@ -144,10 +158,22 @@ export function getNodeTextUses(nodeId: string, node: ChatNode): ChatTextUse[] {
     if (text)
       uses.push({ text, nodeId, role, ...(choiceId ? { choiceId } : {}) });
   };
+  /** The other wordings of a said line (`ChatText.alt`), right after it. */
+  const addAlt = (text: ChatText, line?: number) => {
+    for (const key of text.alt ?? []) {
+      uses.push({
+        text: { key, ...(text.params ? { params: text.params } : {}) },
+        nodeId,
+        role: 'alt',
+        ...(line === undefined ? {} : { line }),
+      });
+    }
+  };
   const addLines = (text: ChatText | readonly ChatText[] | undefined) =>
-    textList(text).forEach((line, index) =>
-      uses.push({ text: line, nodeId, role: 'text', line: index })
-    );
+    textList(text).forEach((line, index) => {
+      uses.push({ text: line, nodeId, role: 'text', line: index });
+      addAlt(line, index);
+    });
   switch (node.kind) {
     case 'message':
       addLines(node.text);
@@ -156,39 +182,56 @@ export function getNodeTextUses(nodeId: string, node: ChatNode): ChatTextUse[] {
       addLines(node.text);
       for (const choice of node.choices) {
         add(choice.label, 'label', choice.id);
-        add(choice.intent, 'intent', choice.id);
       }
       break;
     case 'action':
       addLines(node.text);
-      break;
-    case 'ask':
-      addLines(node.text);
-      for (const field of node.fields) {
-        add(field.label, `field:${field.id}`);
-        if (field.kind === 'text')
-          add(field.placeholder, `placeholder:${field.id}`);
-        if (field.kind === 'single' || field.kind === 'multi') {
-          for (const option of field.options) {
-            add(option.label, `option:${field.id}:${option.value}`);
-          }
-        }
-      }
-      add(node.submit, 'submit');
+      add(node.label, 'label');
       break;
     case 'prompt':
       addLines(node.text);
       add(node.placeholder, 'placeholder');
+      add(node.intent, 'intent');
       break;
     case 'resolve':
       add(node.pending, 'pending');
+      if (node.pending) addAlt(node.pending);
       break;
+    case 'generate':
+      for (const line of node.instructions) add(line, 'instructions');
+      for (const key of node.sources) add({ key }, 'source');
+      break;
+    case 'propose': {
+      addLines(node.text);
+      add(node.placeholder, 'placeholder');
+      add(node.intent, 'intent');
+      // Said lines; `group` and `count` are filled at runtime (declared as params here).
+      const said: [ChatText | undefined, string][] = [
+        [node.pending, 'pending'],
+        [
+          node.groupText && {
+            ...node.groupText,
+            params: { ...node.groupText.params, group: '' },
+          },
+          'groupText',
+        ],
+        [{ ...node.results, params: { ...node.results.params, count: 0 } }, 'results'],
+        [node.followUp, 'followUp'],
+        [node.none, 'none'],
+      ];
+      for (const [text, role] of said) {
+        add(text, role);
+        if (text) addAlt(text);
+      }
+      break;
+    }
   }
   return uses;
 }
 
 /**
- * Every text the tree uses (nodes in order, then intents).
+ * Every text the tree uses (nodes in order, then intents, the scope lines and the replies' lines,
+ * each line followed by its `alt` wordings).
  *
  * @param tree - Tree
  * @returns Text uses
@@ -199,7 +242,27 @@ export function getTreeTextUses(tree: ChatTree): ChatTextUse[] {
     uses.push(...getNodeTextUses(id, node));
   }
   for (const intent of tree.intents ?? []) {
-    uses.push({ text: intent.intent, role: 'intent' });
+    uses.push({ text: intent.intent, intentId: intent.id, role: 'intent' });
+  }
+  const addLines = (
+    lines: readonly ChatText[],
+    role: string,
+    owner: Pick<ChatTextUse, 'replyId'>
+  ) =>
+    lines.forEach((line, index) => {
+      uses.push({ text: line, role, line: index, ...owner });
+      for (const key of line.alt ?? []) {
+        uses.push({
+          text: { key, ...(line.params ? { params: line.params } : {}) },
+          role: 'alt',
+          line: index,
+          ...owner,
+        });
+      }
+    });
+  addLines(tree.scope ?? [], 'scope', {});
+  for (const [replyId, lines] of Object.entries(tree.replies ?? {})) {
+    addLines(lines ?? [], 'reply', { replyId });
   }
   return uses;
 }
@@ -220,6 +283,25 @@ const PLURAL_SUFFIX = /_(?:ordinal_)?(?:zero|one|two|few|many|other)$/;
  */
 export const chatTextBaseKey = (key: string): string =>
   key.replace(PLURAL_SUFFIX, '');
+
+/**
+ * The texts of a key in one language: the key's own text, else its plural forms (`key_one`,
+ * `key_other`…; a text said with a count may have only those).
+ *
+ * @param messages - One language of the document
+ * @param key - Text key
+ * @returns Texts (empty: none)
+ */
+export function chatTextForms(
+  messages: Readonly<Record<string, string>>,
+  key: string
+): string[] {
+  const own = messages[key];
+  if (own !== undefined) return [own];
+  return Object.entries(messages)
+    .filter(([form]) => form !== key && chatTextBaseKey(form) === key)
+    .map(([, text]) => text);
+}
 
 /**
  * Text keys the contract's lookups declare (`ChatContractLookup.texts`), of every lookup or of
@@ -366,14 +448,17 @@ const isFullContract = (
 /**
  * Problems that block publishing a document: every {@link validateTreeIssues} problem against the
  * contract, plus each tree text (tenant namespace) without a non-empty text in a language of the
- * document, plus each button title (menu choice label) longer than `CHAT_BUTTON_TITLE_MAX` (40)
+ * document (scope and reply lines included: a reply the tree rewords has its lines in every
+ * language; a generate step's source that is no text in any language is `generateSource`), plus each button title (menu choice label) longer than `CHAT_BUTTON_TITLE_MAX` (40)
  * characters in a language (`buttonTitle`), plus (when `contract.params` is given) each `{{placeholder}}` of a tree text that is
- * neither a live value nor one of that text's own `params` (`unknownPlaceholder`), plus (when
+ * neither a live value (the contract's, and the bot's `{{app}}`, `CHAT_APP_PARAM`) nor one of
+ * that text's own `params` (`unknownPlaceholder`; in a generate step's text, a contract param is
+ * `generateParam` and an app text `generateSource`), plus (when
  * `contract.lookups` is given) each message key no step uses and no lookup declares
  * (`unreferencedText`, {@link findUnreferencedChatTexts}), plus (when `contract.nodes` is
  * given) each node id the app's code jumps to that the tree lacks (`missingNode`). With a full
- * contract, also the contract's own problems and every problem of each audience's cut tree
- * (`validateChatAudiences`, tagged with `audience`). Quoted keys (`ns:key`) are not checked:
+ * contract, also the contract's own problems and every problem of each used audience's cut
+ * tree (`validateChatAudiences`, tagged with `audience`). Quoted keys (`ns:key`) are not checked:
  * their namespace owns them.
  *
  * @param document - Document to check
@@ -422,15 +507,12 @@ export function validateChatTreeDocument(
     );
     uses.set(id, entry);
   }
-  // Button titles (menu choice labels): WhatsApp's 20-character limit, in every language.
+  // Button titles (menu choice labels): `CHAT_BUTTON_TITLE_MAX`, in every language.
   const titles = new Map<string, { nodeId: string; choiceId: string }>();
   for (const use of getTreeTextUses(document.tree)) {
-    if (use.role !== 'label' || !use.nodeId || !use.choiceId) continue;
+    if (use.role !== 'label' || use.nodeId === undefined || use.choiceId === undefined) continue;
     if (isQuotedChatKey(use.text.key)) continue;
-    titles.set(`${use.nodeId}\n${use.text.key}`, {
-      nodeId: use.nodeId,
-      choiceId: use.choiceId,
-    });
+    titles.set(`${use.nodeId}\n${use.text.key}`, { nodeId: use.nodeId, choiceId: use.choiceId });
   }
   for (const [id, { nodeId, choiceId }] of titles) {
     const key = id.slice(id.indexOf('\n') + 1);
@@ -445,13 +527,47 @@ export function validateChatTreeDocument(
       });
     }
   }
-  const live = contract?.params?.map((param) => param.name);
+  const live = contract?.params && [
+    ...contract.params.map((param) => param.name),
+    CHAT_APP_PARAM,
+  ];
+  // A generate step's sources: each a text of the document (else `generateSource`, not one `missingText` per language).
+  const sources = new Set<string>();
+  // A generate step's texts: the generate function renders them from the release (the bot's texts, `{{app}}`, their own params).
+  const generated = new Set<string>();
+  for (const [nodeId, node] of Object.entries(document.tree.nodes)) {
+    if (node.kind !== 'generate') continue;
+    node.sources.forEach((key) => sources.add(`${nodeId}\n${key}`));
+    for (const key of [...node.instructions.map((line) => line.key), ...node.sources]) {
+      generated.add(`${nodeId}\n${key}`);
+      if (!isQuotedChatKey(key)) continue;
+      issues.push({
+        code: 'generateSource',
+        message: `Node "${nodeId}" free-answer text "${key}" is an app text: the generate function reads only the bot's texts`,
+        params: { key },
+        nodeId,
+      });
+    }
+  }
   for (const { nodeId, key, params } of uses.values()) {
-    const owner = nodeId ? `Node "${nodeId}"` : 'Intent';
+    const owner = nodeId ? `Node "${nodeId}"` : 'Tree';
     const at = nodeId ? { nodeId } : {};
+    if (
+      sources.has(`${nodeId ?? ''}\n${key}`) &&
+      languages.every((language) => chatTextForms(document.messages[language] ?? {}, key).length === 0)
+    ) {
+      issues.push({
+        code: 'generateSource',
+        message: `${owner} source "${key}" is no text of the document`,
+        params: { key },
+        ...at,
+      });
+      continue;
+    }
     for (const language of languages) {
-      const text = document.messages[language]?.[key];
-      if (text === undefined || text.trim() === '') {
+      const texts = chatTextForms(document.messages[language] ?? {}, key);
+      const text = texts.find((form) => form.trim() !== '');
+      if (text === undefined) {
         issues.push({
           code: 'missingText',
           message: `${owner} text "${key}" is missing in "${language}"`,
@@ -461,8 +577,18 @@ export function validateChatTreeDocument(
         continue;
       }
       if (!live) continue;
-      for (const name of getTextPlaceholders(text)) {
-        if (live.includes(name) || params.has(name)) continue;
+      for (const name of new Set(texts.flatMap(getTextPlaceholders))) {
+        if (params.has(name) || name === CHAT_APP_PARAM) continue;
+        if (live.includes(name) && generated.has(`${nodeId ?? ''}\n${key}`)) {
+          issues.push({
+            code: 'generateParam',
+            message: `${owner} free-answer text "${key}" in "${language}" uses contract param "${name}": the browser sets it, it never goes into the prompt`,
+            params: { key, language, name },
+            ...at,
+          });
+          continue;
+        }
+        if (live.includes(name)) continue;
         issues.push({
           code: 'unknownPlaceholder',
           message: `${owner} text "${key}" in "${language}" uses unknown placeholder "${name}"`,

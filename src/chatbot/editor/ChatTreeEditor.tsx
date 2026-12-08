@@ -4,10 +4,10 @@
 /**
  * @fileoverview Chat tree editor
  * @description Admin editor of a tenant's decision tree (owner decision H4,
- * 2026-11-30-chatbot-handoff): a canvas of the whole tree in a chosen language (start points,
- * each step's text, each button with who sees it, validation problems on their step) and an
+ * 2026-11-30-chatbot-handoff): a canvas of the whole tree in a chosen language (the levels
+ * each step welcomes, each step's text, each button with who sees it, validation problems on their step) and an
  * edit panel (texts per language with the placeholder guard, buttons, links, settings, steps,
- * start points). The bot and its host contract are `appConfig.ai.chatbot`. Edits go to a draft in
+ * the welcome step of each level). The bot and its host contract are `appConfig.ai.chatbot`. Edits go to a draft in
  * the editor store; "Save draft" and "Publish" are CRUD writes on the bot's entities (admins);
  * Publish stays disabled while the draft has problems. The document comes from a source: the bot's
  * CRUD rows by default, or the host's (`source`). Workshop mode (prop `workshop`, off by default):
@@ -195,6 +195,7 @@ function ChatTreeEditorBody({
     ],
     actions: contract.actions.map((a) => ({ value: a.name, label: labelOf(a) })),
     lookups: contract.lookups.map((l) => ({ value: l.name, label: labelOf(l) })),
+    sources: (contract.sources ?? []).map((s) => ({ value: s.name, label: labelOf(s) })),
     params: contract.params.map((p) => ({ name: p.name, label: labelOf(p) })),
     contract,
   };
@@ -398,7 +399,12 @@ function ChatTreeEditorBody({
                 />
               </>
             ) : (
-              <ChatTreePanel draft={draft} treeIssues={treeIssues} ctx={ctx} />
+              <ChatTreePanel
+                draft={draft}
+                base={base}
+                treeIssues={treeIssues}
+                ctx={ctx}
+              />
             )}
           </Stack>
         </Stack>
@@ -412,11 +418,11 @@ function ChatTreeEditorBody({
  * admin page (`ChatbotEditorTemplate` of `@donotdev/templates` renders it). Loads the draft
  * (else the published version, else an empty tree: the database is the only source of the tree) through the CRUD layer; edits stay in a draft until "Save draft";
  * "Publish" saves and publishes a new version, and is disabled while the draft has problems
- * (`validateChatTreeDocument`: tree checks against the contract, each role x tier cut, missing
- * texts). Publishing writes one release row per role x tier x language, then the version row.
+ * (`validateChatTreeDocument`: tree checks against the contract, each audience cut, missing
+ * texts). Publishing writes one release row per used audience x language, then the version row.
  * One editor per page (its state is the `useChatTreeEditorStore` singleton). Give it a height (it
  * fills its parent, at least 70% of the viewport; the side panel scrolls inside it). The canvas
- * opens on the first start point at full size. Without the config entry it says so. Client only.
+ * opens on the lowest level's welcome step at full size. Without the config entry it says so. Client only.
  * With `workshop` (off by default) it shows the workshop mind map instead of the canvas and panel
  * (`ChatTreeWorkshop`: one bar with the kinds legend (hotkeys 1-4), language, state, save and
  * publish; Enter / Tab to add cards, live typing, left-to-right layout, "to finish" list), on the

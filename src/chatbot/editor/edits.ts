@@ -3,7 +3,8 @@
 /**
  * @fileoverview Chat tree edits
  * @description Pure, immutable edits of a `ChatTreeDocument` (the editor store applies them to its
- * draft): texts with the placeholder guard, nodes, buttons (choices) and roots. Every function
+ * draft): texts with the placeholder guard, nodes, buttons (choices), the welcome step of each level, the scope lines and
+ * the replies the tree rewords. Every function
  * returns a new document and throws on an invalid edit (unknown node, taken id): the store turns
  * that into a visible error. No React.
  *
@@ -13,17 +14,19 @@
  */
 
 import type {
+  ChatAudience,
   ChatHostContract,
   ChatChoice,
   ChatCondition,
   ChatMenuNode,
   ChatNode,
   ChatNodeKind,
-  ChatRoot,
+  ChatReplyId,
   ChatText,
   ChatTree,
   ChatTreeDocument,
 } from '@donotdev/core';
+import { AI_TIERS, CHAT_AUDIENCES, CHAT_TEXT_WORDINGS_MAX } from '@donotdev/core';
 
 import {
   findUnreferencedChatTexts,
@@ -37,19 +40,16 @@ import { getNodeLinks } from './layout';
 /** Valid node and choice ids: a letter, then letters, digits, `_` or `-` (they become text keys). */
 export const CHAT_EDITOR_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_-]*$/;
 
-/** `maxLength` of a new prompt node (the admin changes it in the panel). */
-export const CHAT_EDITOR_PROMPT_MAX_LENGTH = 300;
-
 /** Something in the tree that points to a node. */
 export type ChatNodeReference =
-  | { kind: 'root'; index: number }
+  | { kind: 'welcome'; level: ChatAudience }
   | { kind: 'node'; nodeId: string; via: string }
   | { kind: 'intent'; intentId: string }
-  | { kind: 'freeText' };
+  | { kind: 'fallback' };
 
 /**
- * Everything that points to a node: roots, other nodes' links (choices, next, onError), intents,
- * the free-text fallback.
+ * Everything that points to a node: the welcome steps, other nodes' links (choices, next, onError), intents,
+ * the tree's `fallback`.
  *
  * @param tree - Tree
  * @param nodeId - Node pointed to
@@ -60,9 +60,9 @@ export function findNodeReferences(
   nodeId: string
 ): ChatNodeReference[] {
   const refs: ChatNodeReference[] = [];
-  tree.roots.forEach((root, index) => {
-    if (root.node === nodeId) refs.push({ kind: 'root', index });
-  });
+  for (const level of CHAT_AUDIENCES) {
+    if (tree.welcome[level] === nodeId) refs.push({ kind: 'welcome', level });
+  }
   for (const [id, node] of Object.entries(tree.nodes)) {
     for (const link of getNodeLinks(node)) {
       if (link.target === nodeId)
@@ -73,7 +73,7 @@ export function findNodeReferences(
     if (intent.next === nodeId)
       refs.push({ kind: 'intent', intentId: intent.id });
   }
-  if (tree.freeText?.fallback === nodeId) refs.push({ kind: 'freeText' });
+  if (tree.fallback === nodeId) refs.push({ kind: 'fallback' });
   return refs;
 }
 
@@ -203,6 +203,8 @@ export function setChatText(
 export interface ChatNodeDefaults {
   action?: string;
   resolver?: string;
+  /** Contract source a new propose step searches. */
+  source?: string;
 }
 
 /**
@@ -239,21 +241,12 @@ export function addChatNode(
     case 'action':
       node = { kind, action: defaults.action ?? '' };
       break;
-    case 'ask':
-      node = {
-        kind,
-        text,
-        fields: [],
-        submit: { key: freeTextKey(document, `${nodeId}.submit`) },
-        next: '',
-      };
-      break;
     case 'prompt':
       node = {
         kind,
         text,
         answer: 'answer',
-        maxLength: CHAT_EDITOR_PROMPT_MAX_LENGTH,
+        intent: { key: freeTextKey(document, `${nodeId}.intent`) },
         next: '',
       };
       break;
@@ -263,7 +256,26 @@ export function addChatNode(
         resolver: defaults.resolver ?? '',
         level: 'L2',
         pending: { key: freeTextKey(document, `${nodeId}.pending`) },
-        onError: '',
+      };
+      break;
+    case 'propose':
+      node = {
+        kind,
+        source: defaults.source ?? '',
+        text,
+        intent: { key: freeTextKey(document, `${nodeId}.intent`) },
+        results: { key: freeTextKey(document, `${nodeId}.results`) },
+        followUp: { key: freeTextKey(document, `${nodeId}.followUp`) },
+        none: { key: freeTextKey(document, `${nodeId}.none`) },
+        level: 'L3',
+      };
+      break;
+    case 'generate':
+      node = {
+        kind,
+        instructions: [{ key: freeTextKey(document, `${nodeId}.instructions`) }],
+        sources: [],
+        tier: AI_TIERS.FAST.id,
       };
       break;
   }
@@ -298,23 +310,34 @@ function unlink(node: ChatNode, nodeId: string): ChatNode {
     case 'message':
     case 'action':
       return node.next === nodeId ? { ...node, next: undefined } : node;
-    case 'ask':
     case 'prompt':
       return node.next === nodeId ? { ...node, next: '' } : node;
     case 'resolve':
       return {
         ...node,
         next: node.next === nodeId ? undefined : node.next,
-        onError: node.onError === nodeId ? '' : node.onError,
+        onError: node.onError === nodeId ? undefined : node.onError,
+      };
+    case 'propose':
+      return {
+        ...node,
+        noneNext: node.noneNext === nodeId ? undefined : node.noneNext,
+        onError: node.onError === nodeId ? undefined : node.onError,
+      };
+    case 'generate':
+      return {
+        ...node,
+        next: node.next === nodeId ? undefined : node.next,
+        onError: node.onError === nodeId ? undefined : node.onError,
       };
   }
 }
 
 /**
- * Removes a node. A node still referenced is refused unless `clearReferences`: then roots and
- * intents pointing to it are removed, menu buttons pointing to it are removed, optional `next`
- * links are dropped and required links (ask/prompt `next`, `onError`, free-text fallback) are
- * emptied, so validation shows what to rewire. Its texts stay in `messages`: once no step uses
+ * Removes a node. A node still referenced is refused unless `clearReferences`: then the welcome
+ * entries and intents pointing to it are removed, menu buttons pointing to it are removed, optional `next`
+ * and `onError` links and the tree's `fallback` are dropped and a prompt's `next` is emptied, so
+ * validation shows what to rewire. Its texts stay in `messages`: once no step uses
  * them, validation reports them (`unreferencedText`) and {@link removeUnreferencedChatTexts}
  * removes them.
  *
@@ -340,9 +363,13 @@ export function removeChatNode(
   for (const [id, node] of Object.entries(document.tree.nodes)) {
     if (id !== nodeId) nodes[id] = unlink(node, nodeId);
   }
+  const { fallback, ...rest } = document.tree;
   const tree: ChatTree = {
-    ...document.tree,
-    roots: document.tree.roots.filter((root) => root.node !== nodeId),
+    ...rest,
+    ...(fallback !== undefined && fallback !== nodeId ? { fallback } : {}),
+    welcome: Object.fromEntries(
+      Object.entries(document.tree.welcome).filter(([, node]) => node !== nodeId)
+    ),
     nodes,
     ...(document.tree.intents
       ? {
@@ -351,19 +378,27 @@ export function removeChatNode(
           ),
         }
       : {}),
-    ...(document.tree.freeText
-      ? {
-          freeText: {
-            ...document.tree.freeText,
-            fallback:
-              document.tree.freeText.fallback === nodeId
-                ? ''
-                : document.tree.freeText.fallback,
-          },
-        }
-      : {}),
   };
   return withTree(document, tree);
+}
+
+/**
+ * Sets where the conversation goes when it has nowhere to go (`ChatTree.fallback`); undefined
+ * removes it (the hand-over again).
+ *
+ * @param document - Draft
+ * @param target - A node of the tree, or undefined
+ * @returns New document
+ * @throws On an unknown node
+ */
+export function setChatFallback(
+  document: ChatTreeDocument,
+  target: string | undefined
+): ChatTreeDocument {
+  const { fallback: _fallback, ...tree } = document.tree;
+  if (target === undefined) return withTree(document, tree);
+  requireNode(document, target);
+  return withTree(document, { ...tree, fallback: target });
 }
 
 // =============================================================================
@@ -483,7 +518,7 @@ export function setChatChoice(
  * other lines; the engine leaves the line out when the condition is false.
  *
  * @param document - Draft
- * @param nodeId - Node with lines (message, menu, action, ask, prompt)
+ * @param nodeId - Node with lines (message, menu, action, prompt, propose)
  * @param line - Position in the node's `text` (0 for a single text)
  * @param when - Condition
  * @returns New document
@@ -495,16 +530,33 @@ export function setChatTextCondition(
   line: number,
   when: ChatCondition | null
 ): ChatTreeDocument {
+  return updateChatLine(document, nodeId, line, (current) => {
+    const { when: _previous, ...rest } = current;
+    return when ? { ...rest, when } : rest;
+  });
+}
+
+/**
+ * Replaces one line of a node (`text`, one or many) with `update(line)`; the node keeps its id and
+ * its other lines.
+ *
+ * @throws On an unknown node or line
+ */
+function updateChatLine(
+  document: ChatTreeDocument,
+  nodeId: string,
+  line: number,
+  update: (current: ChatText) => ChatText
+): ChatTreeDocument {
   const node = requireNode(document, nodeId);
-  if (node.kind === 'resolve' || node.text === undefined) {
+  if (node.kind === 'resolve' || node.kind === 'generate' || node.text === undefined) {
     throw new Error(`Node "${nodeId}" has no text lines`);
   }
   const lines: readonly ChatText[] =
     'key' in node.text ? [node.text] : node.text;
   const current = lines[line];
   if (!current) throw new Error(`Node "${nodeId}" has no line ${line}`);
-  const { when: _previous, ...rest } = current;
-  const updated: ChatText = when ? { ...rest, when } : rest;
+  const updated = update(current);
   if ('key' in node.text || node.kind === 'action') {
     return setChatNode(document, nodeId, { ...node, text: updated });
   }
@@ -514,80 +566,293 @@ export function setChatTextCondition(
   });
 }
 
-// =============================================================================
-// Roots
-// =============================================================================
-
-const withRoots = (document: ChatTreeDocument, roots: readonly ChatRoot[]) =>
-  withTree(document, { ...document.tree, roots });
-
 /**
- * Adds a root (entry point) at the end. Roots run in order: the first whose condition holds starts.
+ * Adds another wording to one line of a node (`ChatText.alt`): a new key (`<key>-alt`, made
+ * free), its texts empty until written (publishing asks for them: `missingText`). At most
+ * `CHAT_TEXT_WORDINGS_MAX` wordings.
  *
  * @param document - Draft
- * @param nodeId - Start node
+ * @param nodeId - Node with lines
+ * @param line - Position in the node's `text`
  * @returns New document
+ * @throws On an unknown node or line, or a line that already has every wording
  */
-export function addChatRoot(
+export function addChatTextWording(
   document: ChatTreeDocument,
-  nodeId: string
+  nodeId: string,
+  line: number
 ): ChatTreeDocument {
-  requireNode(document, nodeId);
-  return withRoots(document, [...document.tree.roots, { node: nodeId }]);
+  return updateChatLine(document, nodeId, line, (current) => {
+    const alt = current.alt ?? [];
+    if (alt.length + 1 >= CHAT_TEXT_WORDINGS_MAX) {
+      throw new Error(
+        `Line ${line} of node "${nodeId}" already has ${CHAT_TEXT_WORDINGS_MAX} wordings`
+      );
+    }
+    return { ...current, alt: [...alt, freeTextKey(document, `${current.key}-alt`)] };
+  });
 }
 
 /**
- * Removes the root at `index`.
+ * Removes one other wording (`key`, one of the line's `alt`) from a line of a node. Its texts
+ * stay until "remove unused texts".
  *
  * @param document - Draft
- * @param index - Root position
+ * @param nodeId - Node with lines
+ * @param line - Position in the node's `text`
+ * @param key - The wording's key
+ * @returns New document
+ * @throws On an unknown node, line or wording
+ */
+export function removeChatTextWording(
+  document: ChatTreeDocument,
+  nodeId: string,
+  line: number,
+  key: string
+): ChatTreeDocument {
+  return updateChatLine(document, nodeId, line, (current) => {
+    if (!current.alt?.includes(key)) {
+      throw new Error(`Line ${line} of node "${nodeId}" has no wording "${key}"`);
+    }
+    const { alt, ...rest } = current;
+    const left = alt.filter((k) => k !== key);
+    return left.length > 0 ? { ...rest, alt: left } : rest;
+  });
+}
+
+// =============================================================================
+// Welcome
+// =============================================================================
+
+/**
+ * Sets a level's welcome step (`undefined`: none, the level starts on the nearest lower level's).
+ *
+ * @param document - Draft
+ * @param level - Level (`CHAT_AUDIENCES`)
+ * @param nodeId - Existing node, or undefined
+ * @returns New document
+ * @throws On a missing node
+ */
+export function setChatWelcome(
+  document: ChatTreeDocument,
+  level: ChatAudience,
+  nodeId: string | undefined
+): ChatTreeDocument {
+  if (nodeId !== undefined) requireNode(document, nodeId);
+  const { [level]: _previous, ...others } = document.tree.welcome;
+  return withTree(document, {
+    ...document.tree,
+    welcome: nodeId === undefined ? others : { ...others, [level]: nodeId },
+  });
+}
+
+/**
+ * A draft whose tree has these lines as its `scope` (none: no `scope`).
+ */
+function withScope(document: ChatTreeDocument, scope: readonly ChatText[]): ChatTreeDocument {
+  const { scope: _previous, ...tree } = document.tree;
+  return { ...document, tree: scope.length > 0 ? { ...tree, scope } : tree };
+}
+
+/**
+ * Adds a line at the end of the tree's `scope` (what the bot does): a new key (`scope.<n>`, made
+ * free), its texts empty until written (publishing asks for them: `missingText`).
+ *
+ * @param document - Draft
  * @returns New document
  */
-export function removeChatRoot(
+export function addChatScopeLine(document: ChatTreeDocument): ChatTreeDocument {
+  const scope = document.tree.scope ?? [];
+  const key = freeTextKey(document, `scope.${scope.length + 1}`);
+  return withScope(document, [...scope, { key }]);
+}
+
+/**
+ * Removes the scope line at `index` (its texts stay until « remove unused texts »).
+ *
+ * @param document - Draft
+ * @param index - Line position
+ * @returns New document
+ */
+export function removeChatScopeLine(
   document: ChatTreeDocument,
   index: number
 ): ChatTreeDocument {
-  return withRoots(
+  return withScope(
     document,
-    document.tree.roots.filter((_, i) => i !== index)
+    (document.tree.scope ?? []).filter((_, i) => i !== index)
   );
 }
 
 /**
- * Moves the root at `index` up (`-1`) or down (`1`).
+ * Sets who reads one scope line (`when: null` = everyone).
  *
  * @param document - Draft
- * @param index - Root position
- * @param offset - `-1` or `1`
- * @returns New document
- */
-export function moveChatRoot(
-  document: ChatTreeDocument,
-  index: number,
-  offset: -1 | 1
-): ChatTreeDocument {
-  return withRoots(document, moveItem(document.tree.roots, index, offset));
-}
-
-/**
- * Sets who a root applies to (`when: null` = everyone).
- *
- * @param document - Draft
- * @param index - Root position
+ * @param index - Line position
  * @param when - Condition
  * @returns New document
+ * @throws On an unknown line
  */
-export function setChatRootCondition(
+export function setChatScopeCondition(
   document: ChatTreeDocument,
   index: number,
   when: ChatCondition | null
 ): ChatTreeDocument {
-  return withRoots(
+  const scope = document.tree.scope ?? [];
+  const current = scope[index];
+  if (!current) throw new Error(`Chat editor: no scope line ${index}`);
+  const { when: _previous, ...line } = current;
+  return withScope(
     document,
-    document.tree.roots.map((root, i) =>
-      i === index ? { node: root.node, ...(when ? { when } : {}) } : root
-    )
+    scope.map((text, i) => (i === index ? (when ? { ...line, when } : line) : text))
   );
+}
+
+/**
+ * A draft whose tree has these reply lines (none: no `replies`).
+ */
+function withReplies(document: ChatTreeDocument, replies: ChatTree['replies']): ChatTreeDocument {
+  const { replies: _previous, ...tree } = document.tree;
+  return {
+    ...document,
+    tree: replies && Object.keys(replies).length > 0 ? { ...tree, replies } : tree,
+  };
+}
+
+/**
+ * Gives an engine reply the tree's own wording (`tree.replies`): one line, a new key
+ * (`replies.<id>`, made free), its texts empty until written (publishing asks for them in every
+ * language: `missingText`). Returns the same document when the tree already rewords it.
+ *
+ * @param document - Draft
+ * @param replyId - Engine reply (`CHAT_REPLIES`)
+ * @returns New document
+ */
+export function addChatReply(
+  document: ChatTreeDocument,
+  replyId: ChatReplyId
+): ChatTreeDocument {
+  if (document.tree.replies?.[replyId]) return document;
+  const key = freeTextKey(document, `replies.${replyId}`);
+  return withReplies(document, { ...document.tree.replies, [replyId]: [{ key }] });
+}
+
+/**
+ * Gives an engine reply back its framework lines: removes it from `tree.replies` (its texts stay
+ * until « remove unused texts »).
+ *
+ * @param document - Draft
+ * @param replyId - Engine reply (`CHAT_REPLIES`)
+ * @returns New document
+ */
+export function removeChatReply(
+  document: ChatTreeDocument,
+  replyId: ChatReplyId
+): ChatTreeDocument {
+  const { [replyId]: _removed, ...replies } = document.tree.replies ?? {};
+  return withReplies(document, replies);
+}
+
+/**
+ * Gives a prompt without an intent (a stored tree from before `ChatPromptNode.intent` was
+ * required) an intent key to fill in, `<nodeId>.intent`. Returns the same document when the
+ * prompt already has one.
+ *
+ * @param document - Draft
+ * @param nodeId - Existing prompt node
+ * @returns New document
+ * @throws On a missing node or a node that is not a prompt
+ */
+export function addChatPromptIntent(
+  document: ChatTreeDocument,
+  nodeId: string
+): ChatTreeDocument {
+  const node = requireNode(document, nodeId);
+  if (node.kind !== 'prompt') throw new Error(`Chat editor: node "${nodeId}" is not a prompt`);
+  // A stored tree can lack it: the type requires it.
+  if (node.intent?.key) return document;
+  const intent = { key: freeTextKey(document, `${nodeId}.intent`) };
+  return withNodes(document, { ...document.tree.nodes, [nodeId]: { ...node, intent } });
+}
+
+/**
+ * Gives an action step a button title to fill in (`<nodeId>.label`: its offer's button, and every
+ * hand-over button when it runs the hand-over action). Returns the same document when it has one.
+ *
+ * @param document - Draft
+ * @param nodeId - Existing action node
+ * @returns New document
+ * @throws On a missing node or a node that is not an action
+ */
+export function addChatActionLabel(
+  document: ChatTreeDocument,
+  nodeId: string
+): ChatTreeDocument {
+  const node = requireNode(document, nodeId);
+  if (node.kind !== 'action') throw new Error(`Chat editor: node "${nodeId}" is not an action`);
+  if (node.label) return document;
+  const label = { key: freeTextKey(document, `${nodeId}.label`) };
+  return withNodes(document, { ...document.tree.nodes, [nodeId]: { ...node, label } });
+}
+
+/**
+ * Gives a generate step one more text to fill in: an instruction line (`<nodeId>.instructions`)
+ * or a source (`<nodeId>.source`, a tree text the model may use).
+ *
+ * @param document - Draft
+ * @param nodeId - Existing generate node
+ * @param part - `instructions` or `sources`
+ * @returns New document
+ * @throws On a missing node or a node that is not a generate step
+ */
+export function addChatGenerateText(
+  document: ChatTreeDocument,
+  nodeId: string,
+  part: 'instructions' | 'sources'
+): ChatTreeDocument {
+  const node = requireNode(document, nodeId);
+  if (node.kind !== 'generate') {
+    throw new Error(`Chat editor: node "${nodeId}" is not a generate step`);
+  }
+  const next: ChatNode =
+    part === 'instructions'
+      ? {
+          ...node,
+          instructions: [
+            ...node.instructions,
+            { key: freeTextKey(document, `${nodeId}.instructions`) },
+          ],
+        }
+      : { ...node, sources: [...node.sources, freeTextKey(document, `${nodeId}.source`)] };
+  return withNodes(document, { ...document.tree.nodes, [nodeId]: next });
+}
+
+/**
+ * Removes one instruction line or source of a generate step (its texts stay until « remove
+ * unused texts »).
+ *
+ * @param document - Draft
+ * @param nodeId - Existing generate node
+ * @param part - `instructions` or `sources`
+ * @param key - Text key of the line or source
+ * @returns New document
+ * @throws On a missing node or a node that is not a generate step
+ */
+export function removeChatGenerateText(
+  document: ChatTreeDocument,
+  nodeId: string,
+  part: 'instructions' | 'sources',
+  key: string
+): ChatTreeDocument {
+  const node = requireNode(document, nodeId);
+  if (node.kind !== 'generate') {
+    throw new Error(`Chat editor: node "${nodeId}" is not a generate step`);
+  }
+  const next: ChatNode =
+    part === 'instructions'
+      ? { ...node, instructions: node.instructions.filter((line) => line.key !== key) }
+      : { ...node, sources: node.sources.filter((source) => source !== key) };
+  return withNodes(document, { ...document.tree.nodes, [nodeId]: next });
 }
 
 // =============================================================================

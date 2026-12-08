@@ -3,20 +3,25 @@ import type { ChatMenuNode, ChatTreeDocument } from '@donotdev/core';
 
 import {
   addChatChoice,
+  addChatGenerateText,
   addChatNode,
-  addChatRoot,
+  addChatPromptIntent,
+  addChatReply,
+  addChatScopeLine,
   findNodeReferences,
   moveChatChoice,
-  moveChatRoot,
   removeChatChoice,
+  removeChatGenerateText,
   removeChatNode,
-  removeChatRoot,
+  removeChatReply,
+  removeChatScopeLine,
   removeUnreferencedChatTexts,
   setChatChoice,
-  setChatRootCondition,
+  setChatScopeCondition,
   setChatNode,
   setChatText,
   setChatTextCondition,
+  setChatWelcome,
 } from '../editor/edits';
 import { validateChatTreeDocument } from '../document';
 
@@ -28,7 +33,7 @@ const doc: ChatTreeDocument = {
   version: 1,
   tree: {
     version: 1,
-    roots: [{ node: 'menu' }],
+    welcome: { public: 'menu' },
     nodes: {
       menu: {
         kind: 'menu',
@@ -54,8 +59,6 @@ const doc: ChatTreeDocument = {
     intents: [{ id: 'i', intent: t('intent'), next: 'info' }],
     freeText: {
       when: { fact: 'signedIn', op: 'truthy' },
-      maxLength: 100,
-      fallback: 'info',
     },
   },
   messages: {
@@ -97,19 +100,18 @@ describe('chat tree edits', () => {
     );
   });
 
-  it('adds nodes with fresh text keys; required links start empty and show as problems', () => {
-    const added = addChatNode(doc, 'ask1', 'ask');
-    expect(added.tree.nodes.ask1).toEqual({
-      kind: 'ask',
-      text: t('ask1.text'),
-      fields: [],
-      submit: t('ask1.submit'),
-      next: '',
+  it('adds nodes with fresh text keys; a lookup starts without onError (the tree\'s fallback)', () => {
+    const added = addChatNode(doc, 'look', 'resolve', { resolver: 'orders' });
+    expect(added.tree.nodes.look).toEqual({
+      kind: 'resolve',
+      resolver: 'orders',
+      level: 'L2',
+      pending: t('look.pending'),
     });
     const issues = validateChatTreeDocument(added);
     expect(
-      issues.filter((i) => i.nodeId === 'ask1').map((i) => i.code)
-    ).toEqual(['missingTarget', 'missingText', 'missingText']);
+      issues.filter((i) => i.nodeId === 'look').map((i) => i.code)
+    ).toEqual(['missingText']);
     expect(
       addChatNode(doc, 'act', 'action', { action: 'openCart' }).tree.nodes.act
     ).toEqual({
@@ -132,13 +134,42 @@ describe('chat tree edits', () => {
     );
   });
 
+  it('a new prompt has an intent key; a stored prompt without one gets it (addChatPromptIntent)', () => {
+    const added = addChatNode(doc, 'p', 'prompt');
+    expect(added.tree.nodes.p).toEqual({
+      kind: 'prompt',
+      text: t('p.text'),
+      answer: 'answer',
+      intent: t('p.intent'),
+      next: '',
+    });
+    expect(addChatPromptIntent(added, 'p')).toBe(added);
+    // The intent is a text like the others: a language without it is reported.
+    expect(
+      validateChatTreeDocument(added)
+        .filter((i) => i.nodeId === 'p' && i.code === 'missingText')
+        .map((i) => i.params.key)
+    ).toContain('p.intent');
+    // A stored tree from before the intent was required (and its unused `maxLength`).
+    const { intent: _intent, ...bare } = added.tree.nodes.p as { intent: unknown };
+    const stored = {
+      ...added,
+      tree: { ...added.tree, nodes: { ...added.tree.nodes, p: { ...bare, maxLength: 40 } } },
+    } as unknown as ChatTreeDocument;
+    expect(
+      validateChatTreeDocument(stored).filter((i) => i.nodeId === 'p').map((i) => i.code)
+    ).toContain('promptIntent');
+    const fixed = addChatPromptIntent(stored, 'p');
+    expect(fixed.tree.nodes.p).toMatchObject({ intent: t('p.intent') });
+    expect(() => addChatPromptIntent(doc, 'menu')).toThrow(/not a prompt/);
+  });
+
   it('refuses to remove a referenced node, or clears its references on request', () => {
     expect(findNodeReferences(doc.tree, 'info').map((r) => r.kind)).toEqual([
       'node',
       'node',
       'node',
       'intent',
-      'freeText',
     ]);
     expect(() => removeChatNode(doc, 'info')).toThrow(/still referenced/);
     const removed = removeChatNode(doc, 'info', { clearReferences: true });
@@ -146,9 +177,8 @@ describe('chat tree edits', () => {
     expect(menu(removed).choices.map((c) => c.id)).toEqual(['b']);
     const lookup = removed.tree.nodes.lookup;
     expect(lookup?.kind === 'resolve' && lookup.next).toBeUndefined();
-    expect(lookup?.kind === 'resolve' && lookup.onError).toBe('');
+    expect(lookup?.kind === 'resolve' && lookup.onError).toBeUndefined();
     expect(removed.tree.intents).toEqual([]);
-    expect(removed.tree.freeText?.fallback).toBe('');
     expect(removed.messages).toBe(doc.messages);
     // An unreferenced node goes as is.
     expect(
@@ -195,24 +225,15 @@ describe('chat tree edits', () => {
     expect(() => addChatChoice(doc, 'info')).toThrow(/not a menu/);
   });
 
-  it('adds, orders, conditions and removes roots', () => {
-    const two = addChatRoot(doc, 'info');
-    expect(two.tree.roots).toEqual([{ node: 'menu' }, { node: 'info' }]);
-    const first = moveChatRoot(two, 1, -1);
-    expect(first.tree.roots.map((r) => r.node)).toEqual(['info', 'menu']);
-    const guarded = setChatRootCondition(first, 0, {
-      fact: 'signedIn',
-      op: 'truthy',
-    });
-    expect(guarded.tree.roots[0]).toEqual({
-      node: 'info',
-      when: { fact: 'signedIn', op: 'truthy' },
-    });
-    expect(setChatRootCondition(guarded, 0, null).tree.roots[0]).toEqual({
-      node: 'info',
-    });
-    expect(removeChatRoot(guarded, 0).tree.roots).toEqual([{ node: 'menu' }]);
-    expect(() => addChatRoot(doc, 'nope')).toThrow(/Unknown node/);
+  it("sets and clears a level's welcome step; removing a node clears its welcome entries", () => {
+    const pro = setChatWelcome(doc, 'pro', 'info');
+    expect(pro.tree.welcome).toEqual({ public: 'menu', pro: 'info' });
+    expect(setChatWelcome(pro, 'pro', undefined).tree.welcome).toEqual({ public: 'menu' });
+    expect(findNodeReferences(pro.tree, 'info')).toContainEqual({ kind: 'welcome', level: 'pro' });
+    expect(
+      removeChatNode(pro, 'info', { clearReferences: true }).tree.welcome
+    ).toEqual({ public: 'menu' });
+    expect(() => setChatWelcome(doc, 'pro', 'nope')).toThrow(/Unknown node/);
   });
 
   it('sets who sees one line of a node, single text or lines', () => {
@@ -239,6 +260,57 @@ describe('chat tree edits', () => {
     expect(() => setChatTextCondition(doc, 'menu', 3, null)).toThrow(
       /no line 3/
     );
+  });
+
+  it('adds and removes instruction lines and sources of a generate step', () => {
+    const added = addChatGenerateText(
+      addChatGenerateText(addChatNode(doc, 'free', 'generate'), 'free', 'instructions'),
+      'free',
+      'sources'
+    );
+    expect(added.tree.nodes.free).toMatchObject({
+      instructions: [t('free.instructions'), t('free.instructions-2')],
+      sources: ['free.source'],
+    });
+    const removed = removeChatGenerateText(
+      removeChatGenerateText(added, 'free', 'instructions', 'free.instructions'),
+      'free',
+      'sources',
+      'free.source'
+    );
+    expect(removed.tree.nodes.free).toMatchObject({
+      instructions: [t('free.instructions-2')],
+      sources: [],
+    });
+    expect(() => removeChatGenerateText(doc, 'info', 'sources', 'info')).toThrow(
+      /not a generate step/
+    );
+  });
+});
+
+describe('scope lines and replies', () => {
+  it('adds scope lines with free keys, sets who reads one, removes them', () => {
+    const one = addChatScopeLine(doc);
+    const two = addChatScopeLine(one);
+    expect(two.tree.scope).toEqual([t('scope.1'), t('scope.2')]);
+    const pro = { fact: 'isPro', op: 'truthy' } as const;
+    const ruled = setChatScopeCondition(two, 1, pro);
+    expect(ruled.tree.scope).toEqual([t('scope.1'), { key: 'scope.2', when: pro }]);
+    expect(setChatScopeCondition(ruled, 1, null).tree.scope).toEqual([t('scope.1'), t('scope.2')]);
+    expect(() => setChatScopeCondition(ruled, 5, null)).toThrow(/no scope line 5/);
+    expect(removeChatScopeLine(ruled, 0).tree.scope).toEqual([{ key: 'scope.2', when: pro }]);
+    expect(removeChatScopeLine(one, 0).tree).not.toHaveProperty('scope');
+  });
+
+  it("gives a reply the tree's own line, then back the framework's; publishing asks for its texts", () => {
+    const own = addChatReply(doc, 'joke');
+    expect(own.tree.replies).toEqual({ joke: [t('replies.joke')] });
+    expect(addChatReply(own, 'joke')).toBe(own);
+    const issues = validateChatTreeDocument({ ...own, tree: { ...own.tree, scope: [t('intent')] } });
+    expect(issues.map((issue) => [issue.code, issue.params.key])).toEqual([
+      ['missingText', 'replies.joke'],
+    ]);
+    expect(removeChatReply(own, 'joke').tree).not.toHaveProperty('replies');
   });
 });
 

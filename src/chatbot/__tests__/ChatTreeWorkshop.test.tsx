@@ -115,8 +115,8 @@ describe('ChatTreeEditor workshop mode', () => {
   it('is off by default: the regular canvas, no workshop legend', async () => {
     render(withBot(<ChatTreeEditor languages={['en']} />));
     await settle();
-    expect(screen.queryByRole('toolbar')).toBeNull();
-    expect(draft().tree.roots).toEqual([]);
+    expect(screen.queryByRole('group', { name: 'chatbotEditor.workshop.legend' })).toBeNull();
+    expect(draft().tree.welcome).toEqual({});
   });
 
   it('types the tree with Enter / Tab, digits stay text while typing, 1-4 set kinds once selected', async () => {
@@ -127,11 +127,11 @@ describe('ChatTreeEditor workshop mode', () => {
     );
     await settle();
     // The root card: the greeting (key here: UI strings are keys in tests).
-    expect(draft().tree.roots).toEqual([{ node: 'start' }]);
+    expect(draft().tree.welcome).toEqual({ public: 'start' });
     expect(draft().messages.en?.['start.text']).toBe(
       'chatbotEditor.workshop.greeting'
     );
-    expect(screen.getByRole('toolbar')).toBeTruthy();
+    expect(screen.getByRole('group', { name: 'chatbotEditor.workshop.legend' })).toBeTruthy();
 
     // The workshop's own start is no edit: nothing unsaved, nothing to undo, no alarm.
     expect(useChatTreeEditorStore.getState().dirty).toBe(false);
@@ -227,7 +227,7 @@ describe('ChatTreeEditor workshop mode', () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(saved).toHaveLength(1);
-    expect(saved[0]?.tree.roots).toEqual([{ node: 'start' }]);
+    expect(saved[0]?.tree.welcome).toEqual({ public: 'start' });
     expect(saved[0]?.messages.en?.['card-1.label']).toBe('Orders');
   });
 

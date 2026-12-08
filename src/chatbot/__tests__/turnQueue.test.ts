@@ -5,7 +5,12 @@ import { describe, expect, test } from 'vitest';
 import { DoNotDevError, ERROR_CODES } from '@donotdev/core';
 import type { ChatTurnRecord } from '@donotdev/core';
 
-import { CHAT_TURNS_MAX_PER_CALL, createChatTurnQueue, toChatTurnBatches } from '../turnQueue';
+import {
+  CHAT_TURNS_MAX_PER_CALL,
+  createChatTurnQueue,
+  isChatTurnConflict,
+  toChatTurnBatches,
+} from '../turnQueue';
 import type { ChatTurnRow } from '@donotdev/core';
 
 const row = (conversationId: string, seq: number): ChatTurnRow => {
@@ -55,6 +60,35 @@ describe('createChatTurnQueue', () => {
     queue.push(row('a', 1));
     await new Promise((resolve) => setTimeout(resolve, 40));
     expect(sent.length).toBe(1);
+  });
+
+  test("a conflict (by code) drops the batch and the conversation's waiting turns, reported once, never retried", async () => {
+    const sent: string[] = [];
+    const errors: [boolean, number][] = [];
+    const conflict = new DoNotDevError('Request failed.', ERROR_CODES.CONFLICT);
+    const queue = createChatTurnQueue({
+      sink: {
+        append: async (batch) => {
+          if (batch[0]?.conversationId === 'a' && batch[0].seq === 1) throw conflict;
+          sent.push(...batch.map((turn) => `${turn.conversationId}${turn.seq}`));
+        },
+      },
+      onError: (error, batch, willRetry) => {
+        expect(isChatTurnConflict(error)).toBe(true);
+        errors.push([willRetry, batch.length]);
+      },
+      delayMs: 60_000,
+    });
+    // 25 turns of `a` (two batches: the second is dropped with the first), one of `b`.
+    const pushed = Array.from({ length: 25 }, (_, i) => queue.push(row('a', i + 1)));
+    const other = queue.push(row('b', 1));
+    await queue.flush();
+    await queue.flush();
+    expect(errors).toEqual([[false, CHAT_TURNS_MAX_PER_CALL]]);
+    expect(sent).toEqual(['b1']);
+    await expect(pushed[24]).rejects.toBe(conflict);
+    await expect(other).resolves.toBeUndefined();
+    expect(isChatTurnConflict(new DoNotDevError('x', ERROR_CODES.ALREADY_EXISTS))).toBe(false);
   });
 
   test('a rate-limit refusal (by code) is dropped at once, never retried', async () => {

@@ -16,7 +16,9 @@
 
 import { createDoNotDevStore } from '@donotdev/core';
 import type {
+  ChatAudience,
   ChatCondition,
+  ChatReplyId,
   ChatHostContract,
   ChatNode,
   ChatNodeKind,
@@ -34,20 +36,29 @@ import {
   saveChatDraft,
 } from '../storage';
 import {
+  addChatActionLabel,
+  addChatGenerateText,
   addChatChoice,
   addChatNode,
-  addChatRoot,
+  addChatPromptIntent,
+  addChatReply,
+  addChatScopeLine,
   moveChatChoice,
-  moveChatRoot,
   removeChatChoice,
+  removeChatGenerateText,
   removeChatNode,
-  removeChatRoot,
+  removeChatReply,
+  removeChatScopeLine,
   removeUnreferencedChatTexts,
   setChatChoice,
+  setChatFallback,
   setChatNode,
-  setChatRootCondition,
+  setChatScopeCondition,
   setChatText,
   setChatTextCondition,
+  setChatWelcome,
+  addChatTextWording,
+  removeChatTextWording,
 } from './edits';
 import type { ChatNodeDefaults } from './edits';
 
@@ -175,16 +186,38 @@ export interface ChatTreeEditorState {
     choiceId: string,
     patch: { next?: string; when?: ChatCondition | null }
   ): boolean;
-  addRoot(nodeId: string): boolean;
-  removeRoot(index: number): boolean;
-  moveRoot(index: number, offset: -1 | 1): boolean;
-  setRootCondition(index: number, when: ChatCondition | null): boolean;
+  /** Gives a prompt without an intent an intent key (`addChatPromptIntent`). */
+  addPromptIntent(nodeId: string): boolean;
+  /** Gives an action step a button title key (`addChatActionLabel`). */
+  addActionLabel(nodeId: string): boolean;
+  /** Gives a generate step one more instruction line or source (`addChatGenerateText`). */
+  addGenerateText(nodeId: string, part: 'instructions' | 'sources'): boolean;
+  /** Removes one instruction line or source of a generate step (`removeChatGenerateText`). */
+  removeGenerateText(nodeId: string, part: 'instructions' | 'sources', key: string): boolean;
+  /** Sets or clears a level's welcome step (`setChatWelcome`). */
+  setWelcome(level: ChatAudience, nodeId: string | undefined): boolean;
+  /** Sets or removes the tree's fallback (`setChatFallback`). */
+  setFallback(target: string | undefined): boolean;
+  /** Adds a scope line (`addChatScopeLine`). */
+  addScopeLine(): boolean;
+  /** Removes the scope line at `index`. */
+  removeScopeLine(index: number): boolean;
+  /** Sets who reads one scope line (`null` = everyone). */
+  setScopeCondition(index: number, when: ChatCondition | null): boolean;
+  /** Gives an engine reply the tree's own line (`addChatReply`). */
+  addReply(replyId: ChatReplyId): boolean;
+  /** Gives an engine reply back its framework lines (`removeChatReply`). */
+  removeReply(replyId: ChatReplyId): boolean;
   /** Sets who sees one line of a node (`null` = everyone). */
   setTextCondition(
     nodeId: string,
     line: number,
     when: ChatCondition | null
   ): boolean;
+  /** Adds another wording to a line (`ChatText.alt`, at most `CHAT_TEXT_WORDINGS_MAX` in all). */
+  addTextWording(nodeId: string, line: number): boolean;
+  /** Removes another wording (`key`, one of the line's `alt`). */
+  removeTextWording(nodeId: string, line: number, key: string): boolean;
   /** Removes the texts no step uses and no lookup of `contract` declares (`unreferencedText`). */
   removeUnreferencedTexts(contract: ChatHostContract): boolean;
 
@@ -192,8 +225,8 @@ export interface ChatTreeEditorState {
   saveDraft(contract: ChatHostContract): Promise<boolean>;
   /**
    * Publishes the draft (the host contract written into it, saved first) when it has no problem
-   * (`validateChatTreeDocument` against the contract, role x tier cuts included), through the
-   * source (default: version N = latest + 1, one release row per role x tier x language, then the
+   * (`validateChatTreeDocument` against the contract, audience cuts included), through the
+   * source (default: version N = latest + 1, one release row per used audience x language, then the
    * version row, `publishChatDocument`); the published version becomes base and draft. Returns it, or null
    * (problems: error `invalid`; storage failure: error `publish`, publish again).
    */
@@ -358,14 +391,27 @@ export const useChatTreeEditorStore = createDoNotDevStore<ChatTreeEditorState>({
         apply((draft) => moveChatChoice(draft, menuId, choiceId, offset)),
       setChoice: (menuId, choiceId, patch) =>
         apply((draft) => setChatChoice(draft, menuId, choiceId, patch)),
-      addRoot: (nodeId) => apply((draft) => addChatRoot(draft, nodeId)),
-      removeRoot: (index) => apply((draft) => removeChatRoot(draft, index)),
-      moveRoot: (index, offset) =>
-        apply((draft) => moveChatRoot(draft, index, offset)),
-      setRootCondition: (index, when) =>
-        apply((draft) => setChatRootCondition(draft, index, when)),
+      addPromptIntent: (nodeId) =>
+        apply((draft) => addChatPromptIntent(draft, nodeId)),
+      addActionLabel: (nodeId) => apply((draft) => addChatActionLabel(draft, nodeId)),
+      addGenerateText: (nodeId, part) =>
+        apply((draft) => addChatGenerateText(draft, nodeId, part)),
+      removeGenerateText: (nodeId, part, key) =>
+        apply((draft) => removeChatGenerateText(draft, nodeId, part, key)),
+      setWelcome: (level, nodeId) => apply((draft) => setChatWelcome(draft, level, nodeId)),
+      setFallback: (target) => apply((draft) => setChatFallback(draft, target)),
+      addScopeLine: () => apply((draft) => addChatScopeLine(draft)),
+      removeScopeLine: (index) => apply((draft) => removeChatScopeLine(draft, index)),
+      setScopeCondition: (index, when) =>
+        apply((draft) => setChatScopeCondition(draft, index, when)),
+      addReply: (replyId) => apply((draft) => addChatReply(draft, replyId)),
+      removeReply: (replyId) => apply((draft) => removeChatReply(draft, replyId)),
       setTextCondition: (nodeId, line, when) =>
         apply((draft) => setChatTextCondition(draft, nodeId, line, when)),
+      addTextWording: (nodeId, line) =>
+        apply((draft) => addChatTextWording(draft, nodeId, line)),
+      removeTextWording: (nodeId, line, key) =>
+        apply((draft) => removeChatTextWording(draft, nodeId, line, key)),
       removeUnreferencedTexts: (contract) =>
         apply((draft) => removeUnreferencedChatTexts(draft, contract)),
 

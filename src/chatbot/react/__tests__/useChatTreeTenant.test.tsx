@@ -12,7 +12,7 @@ const doc: ChatTreeDocument = {
   version: 3,
   tree: {
     version: 1,
-    roots: [{ node: 'hi' }],
+    welcome: { public: 'hi' },
     nodes: {
       hi: { kind: 'message', text: { key: 'greet.hi', params: { name: 'x' } } },
     },

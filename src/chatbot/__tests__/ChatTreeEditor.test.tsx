@@ -28,7 +28,7 @@ const fixture: ChatTreeDocument = {
   version: 0,
   tree: {
     version: 1,
-    roots: [{ node: 'menu' }],
+    welcome: { public: 'menu' },
     nodes: {
       menu: {
         kind: 'menu',
@@ -43,7 +43,7 @@ const fixture: ChatTreeDocument = {
           { id: 'lost', label: { key: 'menu.lost' }, next: 'nowhere' },
         ],
       },
-      hello: { kind: 'message', text: { key: 'hello' }, awaitsTyping: true },
+      hello: { kind: 'message', text: { key: 'hello' } },
     },
   },
   messages: {
@@ -119,9 +119,6 @@ describe('ChatTreeEditor', () => {
     expect(
       screen.getAllByText('chatbotEditor.issue.missingTarget').length
     ).toBeGreaterThan(0);
-    expect(
-      screen.getAllByText('chatbotEditor.awaitsTyping').length
-    ).toBeGreaterThan(0);
     // Publish is blocked while the draft has a problem.
     const publish = screen.getByRole('button', {
       name: /chatbotEditor\.publish$/,
@@ -195,7 +192,7 @@ describe('ChatTreeEditor', () => {
     expect(base).toBeNull();
     expect(draft?.tenantId).toBe('shop');
     expect(draft?.version).toBe(0);
-    expect(draft?.tree.roots).toEqual([]);
+    expect(draft?.tree.welcome).toEqual({});
     expect(draft?.tree.nodes).toEqual({});
     const publish = screen.getByRole('button', {
       name: /chatbotEditor\.publish$/,

@@ -13,7 +13,7 @@
  * @author AMBROISE PARK Consulting
  */
 
-export { CHAT_TURN_STASH_PREFIX, ChatBot } from './ChatBot';
+export { ChatBot } from './ChatBot';
 export { ChatWidget } from './ChatWidget';
 export {
   ChatShellProvider,
@@ -30,13 +30,11 @@ export type {
   ChatAvatar,
   ChatBotWidgetOptions,
   ChatCardRenderer,
-  ChatImageUploader,
   ChatTeaser,
   ChatWidgetProps,
 } from './types';
-export { CHAT_PERSIST_PREFIX, useChatEngine } from './useChatEngine';
 export { useChatTreeTenant } from './useChatTreeTenant';
-export { transcriptFileName, translateChatText } from './helpers';
+export { transcriptFileName } from './helpers';
 export type { ChatTextParams } from './helpers';
 export { useDictation } from './useSpeech';
 export type {
@@ -44,9 +42,9 @@ export type {
   UseDictationReturn,
 } from './useSpeech';
 export type {
-  ChatConversationStore,
-  UseChatEngineConfig,
-  UseChatEngineReturn,
-} from './useChatEngine';
+  ChatbotEngineConfig,
+  ChatConversationSource,
+  ChatResume,
+} from './botRuntime';
 export { useChatbotVisitor } from './visitor';
 export type { ChatbotVisitor } from './visitor';

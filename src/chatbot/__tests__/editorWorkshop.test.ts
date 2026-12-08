@@ -72,7 +72,7 @@ const title = (doc: ChatTreeDocument, cardId: string) => {
 describe('workshop root card', () => {
   it('starts an empty bot with one root card: the greeting, as the only start point', () => {
     const doc = started();
-    expect(doc.tree.roots).toEqual([{ node: 'start' }]);
+    expect(doc.tree.welcome).toEqual({ public: 'start' });
     expect(doc.tree.nodes.start).toEqual({
       kind: 'menu',
       text: { key: 'start.text' },

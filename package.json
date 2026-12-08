@@ -1,6 +1,6 @@
 {
   "name": "@donotdev/ai",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "private": false,
   "type": "module",
   "license": "MIT",
@@ -59,39 +59,29 @@
   },
   "dependencies": {},
   "peerDependencies": {
-    "@ai-sdk/react": "^4.0.174",
-    "@donotdev/auth": "^0.3.9",
-    "@donotdev/components": "^0.3.13",
-    "@donotdev/core": "^0.3.14",
-    "@donotdev/crud": "^0.3.11",
+    "@donotdev/auth": "^0.4.0",
+    "@donotdev/components": "^0.4.0",
+    "@donotdev/core": "^0.4.0",
+    "@donotdev/crud": "^0.4.0",
     "@xyflow/react": "^13.0.3",
-    "ai": "^7.0.170",
     "lucide-react": "^0.575.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "peerDependenciesMeta": {
-    "@ai-sdk/react": {
-      "optional": true
-    },
     "@donotdev/auth": {
       "optional": true
     },
     "@xyflow/react": {
       "optional": true
-    },
-    "ai": {
-      "optional": true
     }
   },
   "devDependencies": {
-    "@ai-sdk/react": "^4.0.174",
     "@donotdev/auth": "workspace:*",
     "@donotdev/components": "workspace:*",
     "@donotdev/core": "workspace:*",
     "@donotdev/crud": "workspace:*",
     "@xyflow/react": "^13.0.3",
-    "ai": "^7.0.170",
     "lucide-react": "^0.575.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

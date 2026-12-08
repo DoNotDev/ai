@@ -176,8 +176,8 @@ export function ChatTreeWorkshop({
     position: { x: number; y: number };
   } | null>(null);
 
-  const hasRoot = draft.tree.roots.length > 0;
-  // A bot with no start point: the root card, the greeting naming the business.
+  const hasRoot = Object.keys(draft.tree.welcome).length > 0;
+  // A bot with no welcome step: the root card, the greeting naming the business.
   useEffect(() => {
     if (hasRoot) return;
     const greeting = t('chatbotEditor.workshop.greeting', {
@@ -597,7 +597,7 @@ export function ChatTreeWorkshop({
           align="center"
           wrap="wrap"
           width="fit"
-          role="toolbar"
+          role="group"
           aria-label={t('chatbotEditor.workshop.legend')}
         >
           {CHAT_WORKSHOP_KINDS.map((kind, index) => (

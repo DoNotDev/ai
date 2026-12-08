@@ -5,10 +5,12 @@
  * @description Queues the engine's turn records and saves them in batches through a sink (the
  * bot's CRUD writes, `appendChatTurns`: 1 to {@link CHAT_TURNS_MAX_PER_CALL} turns of one
  * conversation per call), after a quiet time, on demand (`pagehide`, hidden tab), with one retry
- * (none after a rate-limit refusal) and a stash for the turns a page could not confirm. No React,
- * no window: the bot wires the page events and the stash.
+ * (none after a rate-limit refusal or a conflict) and a stash for the turns a page could not
+ * confirm. A conflict (another device of the account wrote a turn number first) drops the
+ * conversation's waiting turns: the bot reopens it from the server. No React, no window: the bot
+ * wires the page events and the stash.
  *
- * @version 0.2.0
+ * @version 0.3.0
  * @since 0.3.3
  * @author AMBROISE PARK Consulting
  */
@@ -19,7 +21,8 @@ import type { ChatTurnRow } from '@donotdev/core';
 /**
  * Where turns are saved: 1 to {@link CHAT_TURNS_MAX_PER_CALL} turns of ONE conversation per
  * call; rejects on failure. A turn already saved (conversation, seq: the database's unique index)
- * counts as saved: a retry is safe.
+ * counts as saved: a retry is safe. Another turn stored under a turn's key rejects with
+ * `ERROR_CODES.CONFLICT` ({@link isChatTurnConflict}).
  */
 export interface ChatTurnSink {
   append(batch: readonly ChatTurnRow[]): Promise<void>;
@@ -64,6 +67,15 @@ export function toChatTurnBatches(
 export const isChatTurnsRateLimited = (error: unknown): boolean =>
   error instanceof DoNotDevError &&
   error.code === ERROR_CODES.RATE_LIMIT_EXCEEDED;
+
+/**
+ * True for a turn whose key (conversation, seq) holds another turn (`appendChatTurns`: another
+ * device of the same account wrote that number first): a `DoNotDevError` with code
+ * `ERROR_CODES.CONFLICT` (by code). The queue drops the conversation's waiting turns, never
+ * retried; the bot reopens the conversation from the server.
+ */
+export const isChatTurnConflict = (error: unknown): boolean =>
+  error instanceof DoNotDevError && error.code === ERROR_CODES.CONFLICT;
 
 /**
  * Keeps the turns not confirmed saved across a page load: a send started on `pagehide` is
@@ -119,9 +131,11 @@ interface Waiter {
 }
 
 /**
- * Queue with a timer flush. A failed batch is retried once, at the next flush (never in a loop), except a rate-limit refusal, dropped at once;
- * a second failure drops it (the error is reported both times). Sends are serialised. Turns a
- * previous page stashed are queued first.
+ * Queue with a timer flush. A failed batch is retried once, at the next flush (never in a loop),
+ * except a rate-limit refusal, dropped at once; a second failure drops it (the error is reported
+ * both times). A conflict ({@link isChatTurnConflict}) drops the batch and every waiting turn of
+ * its conversation (reported once, with the batch). Sends are serialised. Turns a previous page
+ * stashed are queued first.
  *
  * @param options - Sink, error report, delay, stash
  * @returns The queue
@@ -148,11 +162,26 @@ export function createChatTurnQueue({
     }, delayMs);
   };
 
+  const drop = (rows: readonly ChatTurnRow[], error: unknown): void => {
+    for (const dropped of rows) {
+      unconfirmed.delete(dropped);
+      waiters.get(dropped)?.reject(error);
+      waiters.delete(dropped);
+    }
+  };
+
   const run = async () => {
     const taken = queued;
     queued = [];
     const failuresOf = new Map(taken.map((q) => [q.row, q.failures]));
+    /** Conversations a conflict stopped: their remaining turns are dropped. */
+    const conflicts = new Map<string, unknown>();
     for (const batch of toChatTurnBatches(taken.map((q) => q.row))) {
+      const conversationId = batch[0]?.conversationId ?? '';
+      if (conflicts.has(conversationId)) {
+        drop(batch, conflicts.get(conversationId));
+        continue;
+      }
       try {
         await sink.append(batch);
         for (const sent of batch) {
@@ -161,18 +190,24 @@ export function createChatTurnQueue({
           waiters.delete(sent);
         }
       } catch (error) {
+        if (isChatTurnConflict(error)) {
+          conflicts.set(conversationId, error);
+          const waiting = queued.filter(
+            (q) => q.row.conversationId === conversationId
+          );
+          queued = queued.filter(
+            (q) => q.row.conversationId !== conversationId
+          );
+          onError(error, batch, false);
+          drop([...batch, ...waiting.map((q) => q.row)], error);
+          continue;
+        }
         const retry =
           !isChatTurnsRateLimited(error) &&
           batch.every((row) => (failuresOf.get(row) ?? 0) === 0);
         onError(error, batch, retry);
         if (retry) queued.push(...batch.map((row) => ({ row, failures: 1 })));
-        else {
-          for (const dropped of batch) {
-            unconfirmed.delete(dropped);
-            waiters.get(dropped)?.reject(error);
-            waiters.delete(dropped);
-          }
-        }
+        else drop(batch, error);
       }
     }
     if (queued.length > 0) schedule();

@@ -1,11 +1,14 @@
 // @vitest-environment happy-dom
-import { act, fireEvent, render, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ChatTenant, ChatTurnContext, ChatTurnRecord } from '@donotdev/core';
-import { useOverlayStore } from '@donotdev/core';
+import type { ChatMessage, ChatTenant, ChatTurnContext, ChatTurnRecord } from '@donotdev/core';
+import { CHAT_ROUTE, useOverlayStore } from '@donotdev/core';
 
+import type { ChatConversationSummary } from '@donotdev/core';
 import { ChatWidget } from '../ChatWidget';
-import { setChatbotLauncher, useChatbotStore } from '../../useChatbot';
+import type { ChatResume } from '../botRuntime';
+import { setChatbot, useChatbotStore } from '../../useChatbot';
+import { resetChatbotStore } from './resetChatbotStore';
 
 // These tests drive the conversation, not its pace: no typing time (the pace has its own tests
 // in helpers.test.ts).
@@ -20,7 +23,7 @@ const tenant: ChatTenant = {
   namespace: 'chat',
   tree: {
     version: 1,
-    roots: [{ node: 'menu' }],
+    welcome: { public: 'menu' },
     nodes: {
       menu: {
         kind: 'menu',
@@ -32,17 +35,9 @@ const tenant: ChatTenant = {
       },
       openCart: { kind: 'action', action: 'openCart', next: 'bye' },
       bye: { kind: 'message', text: { key: 'bye' } },
-      fallback: { kind: 'message', text: { key: 'f' } },
-      prompt: { kind: 'prompt', text: { key: 'describe' }, answer: 'about', placeholder: { key: 'example' }, maxLength: 40, next: 'bye' },
-      form: {
-        kind: 'ask',
-        text: { key: 'tell' },
-        fields: [{ id: 'about', kind: 'text', label: { key: 'about' }, maxLength: 50 }],
-        submit: { key: 'go' },
-        next: 'bye',
-      },
+      prompt: { kind: 'prompt', text: { key: 'describe' }, answer: 'about', placeholder: { key: 'example' }, intent: { key: 'describe.intent' }, next: 'bye' },
     },
-    freeText: { when: { fact: 'signedIn', op: 'truthy' }, maxLength: 100, fallback: 'fallback' },
+    freeText: { when: { fact: 'signedIn', op: 'truthy' } },
   },
 };
 
@@ -102,9 +97,55 @@ const closeOverlays = () => {
   store.closeChat();
 };
 
-afterEach(() => {
+afterEach(async () => {
   act(() => closeOverlays());
+  // The bot's engine is the store's, not the mount's: each test starts with none (and no widget
+  // left mounted by a failed test, which would create its engine again).
+  cleanup();
+  await act(() => resetChatbotStore());
 });
+
+/** A button of the transcript by its text. */
+/** A stored conversation of `tenant` (welcome, the pick `a`, `bye`), as `conversation.open` resumes it. */
+const resumed = (conversationId = 'stored'): ChatResume => {
+  const at = '2026-11-01T10:00:00.000Z';
+  const base = { at, conversationId };
+  return {
+    conversation: {
+      conversationId,
+      seq: 3,
+      messages: [
+        { ...base, id: `turn:${conversationId}:1`, actor: 'bot', nodeId: 'menu', seq: 1, outputs: [{ type: 'text', text: { key: 'q' } }, { type: 'choices', nodeId: 'menu', choices: [{ id: 'a', label: { key: 'a' } }] }] },
+        { ...base, id: `turn:${conversationId}:2`, actor: 'user', nodeId: 'menu', seq: 2, outputs: [{ type: 'text', text: { key: 'a' } }], choiceId: 'a', saved: true },
+        { ...base, id: `turn:${conversationId}:3`, actor: 'bot', nodeId: 'bye', seq: 3, outputs: [{ type: 'text', text: { key: 'bye' } }] },
+      ],
+      currentNodeId: 'bye',
+      answers: {},
+      visited: ['menu', 'bye'],
+      typed: 0,
+      ratings: {},
+    },
+  };
+};
+
+const logButton = (text: string) =>
+  [...document.querySelectorAll<HTMLButtonElement>('[role=log] button')].find((b) => b.textContent === text);
+
+/**
+ * Leaves the welcome layout (W7: the first pick switches to the transcript), then reopens the
+ * answered menu (W4: it folded to its pick) so its reply buttons show in the menu's bubble.
+ */
+const pickThenReopen = async () => {
+  await waitFor(() => expect(logButton('a')).toBeDefined());
+  await act(async () => {
+    fireEvent.click(logButton('a')!);
+    await new Promise((r) => setTimeout(r, 100));
+  });
+  await waitFor(() => expect(logButton('chatbot.changeAnswer')).toBeDefined());
+  await act(async () => {
+    fireEvent.click(logButton('chatbot.changeAnswer')!);
+  });
+};
 
 describe('ChatWidget', () => {
   for (const signedIn of [false, true]) {
@@ -114,7 +155,7 @@ describe('ChatWidget', () => {
         <ChatWidget
           tenant={tenant}
           facts={{ signedIn }}
-          router={async () => ({ target: null })}
+          router={async () => ({ target: CHAT_ROUTE.UNCLEAR, confidence: 0.9 })}
           title={{ key: 't' }}
           launcherLabel={{ key: 'l' }}
           avatar={() => null}
@@ -139,7 +180,7 @@ describe('ChatWidget', () => {
       <ChatWidget
         tenant={tenant}
         facts={{ signedIn: true }}
-        router={async () => ({ target: null })}
+        router={async () => ({ target: CHAT_ROUTE.UNCLEAR, confidence: 0.9 })}
         title={{ key: 't' }}
         launcherLabel={{ key: 'l' }}
         avatar={() => null}
@@ -232,7 +273,7 @@ describe('ChatWidget', () => {
     setPhone(false);
     const cardTenant: ChatTenant = {
       id: 'cards', namespace: 'chat',
-      tree: { version: 1, roots: [{ node: 'res' }], nodes: { res: { kind: 'resolve', resolver: 'find', level: 'L3', onError: 'res' } } },
+      tree: { version: 1, welcome: { public: 'res' }, nodes: { res: { kind: 'resolve', resolver: 'find', level: 'L3', onError: 'res' } } },
     } as ChatTenant;
     const view = render(
       <ChatWidget
@@ -295,7 +336,7 @@ describe('ChatWidget', () => {
         title={{ key: 't' }}
         launcherLabel={{ key: 'l' }}
         avatar={() => null}
-        teaser={{ text: { key: 'teaser' }, delayMs: 10, start: 'form' }}
+        teaser={{ text: { key: 'teaser' }, delayMs: 10, start: 'prompt' }}
       />
     );
     await settle(50);
@@ -306,7 +347,7 @@ describe('ChatWidget', () => {
       await new Promise((r) => setTimeout(r, 100));
     });
     const log = document.querySelector('[role=log]');
-    expect(log?.textContent).toContain('tell');
+    expect(log?.textContent).toContain('describe');
     expect(log?.textContent).not.toContain('q');
     view.unmount();
   }, 10000);
@@ -354,15 +395,16 @@ describe('ChatWidget', () => {
     view.unmount();
   }, 10000);
 
-  it('typing bar: a pill and one round button (mic when empty, send with text); always there, disabled while a form is open', async () => {
+  it('typing bar: a pill and one round button (mic when empty, send with text); always there, disabled while typing is closed', async () => {
     setPhone(false);
-    const formFirst: ChatTenant = { ...tenant, tree: { ...tenant.tree, roots: [{ node: 'form' }] } };
-    for (const [tree, composer] of [[tenant, true], [formFirst, false]] as const) {
+    const { freeText: _freeText, ...buttonsOnly } = tenant.tree;
+    const closed: ChatTenant = { ...tenant, tree: buttonsOnly };
+    for (const [tree, composer] of [[tenant, true], [closed, false]] as const) {
       const view = render(
         <ChatWidget
           tenant={tree}
           facts={{ signedIn: true }}
-          router={async () => ({ target: null })}
+          router={async () => ({ target: CHAT_ROUTE.UNCLEAR, confidence: 0.9 })}
           title={{ key: 't' }}
           launcherLabel={{ key: 'l' }}
           avatar={() => null}
@@ -401,13 +443,16 @@ describe('ChatWidget', () => {
     }
   }, 10000);
 
-  it('a prompt node opens the typing field even for a visitor who cannot type freely, with its placeholder and limit', async () => {
+  it('a prompt node opens the typing field even for a visitor who cannot type freely, with its placeholder and the framework limit', async () => {
     setPhone(false);
-    const promptFirst: ChatTenant = { ...tenant, tree: { ...tenant.tree, roots: [{ node: 'prompt' }] } };
+    const promptFirst: ChatTenant = { ...tenant, tree: { ...tenant.tree, welcome: { public: 'prompt' } } };
+    // On topic: the message is the prompt's answer.
+    const router = vi.fn(async () => ({ target: 'step:prompt', confidence: 0.9 }));
     const view = render(
       <ChatWidget
         tenant={promptFirst}
         facts={{ signedIn: false }}
+        router={router}
         title={{ key: 't' }}
         launcherLabel={{ key: 'l' }}
         avatar={() => null}
@@ -417,7 +462,7 @@ describe('ChatWidget', () => {
     await settle(100);
     const field = document.querySelector<HTMLTextAreaElement>('textarea[name=message]');
     expect(field?.getAttribute('placeholder')).toBe('example');
-    expect(field?.maxLength).toBe(40);
+    expect(field?.maxLength).toBe(CHAT_ROUTE.TEXT_MAX);
     expect(document.activeElement).toBe(field);
     await act(async () => {
       field!.value = 'peaux sensibles';
@@ -428,6 +473,7 @@ describe('ChatWidget', () => {
       await new Promise((r) => setTimeout(r, 100));
     });
     expect(document.querySelector('[role=log]')?.textContent).toContain('peaux sensibles');
+    expect(router).toHaveBeenCalledTimes(1);
     // Answered: typing closes (the bar stays, disabled).
     expect(document.querySelector<HTMLTextAreaElement>('textarea[name=message]')?.disabled).toBe(true);
     // The field closed under the focus: the log takes it, not the panel frame.
@@ -436,24 +482,34 @@ describe('ChatWidget', () => {
   }, 10000);
 
   for (const phone of [true, false]) {
-    it(`header: Download, Close as two icon buttons, no overflow menu (${phone ? 'phone' : 'wide'})`, async () => {
+    it(`header: New conversation, Close as icon buttons; Download only with transcript (${phone ? 'phone' : 'wide'})`, async () => {
       setPhone(phone);
-      const view = render(
-        <ChatWidget
-          tenant={tenant}
-          facts={{ signedIn: false }}
-          title={{ key: 't' }}
-          launcherLabel={{ key: 'l' }}
-          avatar={() => null}
-          defaultOpen
-        />
-      );
-      await settle(100);
-      const header = document.querySelector('[role=dialog] header');
-      const labels = [...(header?.querySelectorAll('button') ?? [])].map((b) => b.getAttribute('aria-label'));
-      expect(labels).toEqual(['chatbot.transcript.download', 'chatbot.close']);
-      act(() => closeOverlays());
-      view.unmount();
+      const labelsOf = async (transcript: boolean | undefined) => {
+        const view = render(
+          <ChatWidget
+            tenant={tenant}
+            facts={{ signedIn: false }}
+            title={{ key: 't' }}
+            launcherLabel={{ key: 'l' }}
+            avatar={() => null}
+            transcript={transcript}
+            defaultOpen
+          />
+        );
+        await settle(100);
+        const header = document.querySelector('[role=dialog] header');
+        const labels = [...(header?.querySelectorAll('button') ?? [])].map((b) => b.getAttribute('aria-label'));
+        act(() => closeOverlays());
+        view.unmount();
+        return labels;
+      };
+      // Opt-in (default false): support-style bots only.
+      expect(await labelsOf(undefined)).toEqual(['chatbot.newConversation', 'chatbot.close']);
+      expect(await labelsOf(true)).toEqual([
+        'chatbot.newConversation',
+        'chatbot.transcript.download',
+        'chatbot.close',
+      ]);
     }, 10000);
   }
 
@@ -476,7 +532,7 @@ describe('ChatWidget', () => {
     view.unmount();
   });
 
-  it('wide screens: the panel closes when focus moves back into the page; the launcher is a bottom Floating', async () => {
+  it('wide screens: the docked panel stays open on a click or focus in the page, Escape there closes it; the launcher is a bottom Floating', async () => {
     setPhone(false);
     const page = document.createElement('button');
     page.textContent = 'page';
@@ -498,8 +554,19 @@ describe('ChatWidget', () => {
     act(() => useOverlayStore.getState().openChat());
     await settle(100);
     expect(document.querySelector('[role=dialog]')).not.toBeNull();
+    // W5b (owner 2026-12-05): no light dismiss on desktop; the panel stays beside the page.
     await act(async () => {
       page.focus();
+      fireEvent.pointerDown(page);
+      fireEvent.click(page);
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(useOverlayStore.getState().isChatOpen).toBe(true);
+    expect(document.querySelector('[role=dialog]')).not.toBeNull();
+    expect(document.activeElement).toBe(page);
+    // Escape closes it without moving focus into it first (WCAG 2.4.11).
+    await act(async () => {
+      fireEvent.keyDown(page, { key: 'Escape' });
       await new Promise((r) => setTimeout(r, 0));
     });
     expect(useOverlayStore.getState().isChatOpen).toBe(false);
@@ -560,14 +627,14 @@ describe('ChatWidget', () => {
     }, 10000);
   });
 
-  describe('end rating: a bot message with three reply buttons; the comment after a poor score', () => {
-    /** Opens the widget, reaches the end of the conversation (choice "a" -> bye). */
-    async function reachEnd(turns: ChatTurnRecord[], probe: ChatTenant = tenant) {
+  describe('answer rating: a 👍 / 👎 pair on every bot message', () => {
+    it('rates any bot message, changeable; the pick stays marked on its menu, no visitor bubble', async () => {
       setPhone(false);
       window.sessionStorage.clear();
+      const turns: ChatTurnRecord[] = [];
       const view = render(
         <ChatWidget
-          tenant={probe}
+          tenant={tenant}
           facts={{ signedIn: false }}
           title={{ key: 't' }}
           launcherLabel={{ key: 'l' }}
@@ -579,125 +646,42 @@ describe('ChatWidget', () => {
       );
       act(() => useOverlayStore.getState().openChat());
       await settle(100);
-      const choice = [...document.querySelectorAll('button')].find((b) => b.textContent === 'a');
+      const reply = (text: string) =>
+        [...document.querySelectorAll('[role=log] button')].find((b) => b.textContent === text);
       await act(async () => {
-        fireEvent.click(choice!);
+        fireEvent.click(reply('a')!);
         await new Promise((r) => setTimeout(r, 100));
       });
-      return view;
-    }
-    const button = (ends: string) =>
-      [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] button')].find((b) =>
-        (b.textContent ?? '').endsWith(ends)
-      );
-    const click = (ends: string) =>
-      act(async () => {
-        fireEvent.click(button(ends)!);
+      await waitFor(() => expect(document.querySelector('[role=log]')?.textContent).toContain('bye'));
+      expect(document.querySelector('[role=log] article[data-actor=user]')).toBeNull();
+      // The answered menu folded to its pick (W4): a line, no reply buttons.
+      expect(reply('chatbot.changeAnswer')).toBeDefined();
+      expect(reply('cart')).toBeUndefined();
+      expect(document.querySelector('[role=log]')?.textContent).toContain('achatbot.pickedchatbot.changeAnswer');
+      const thumb = (value: 'up' | 'down') =>
+        document.querySelectorAll<HTMLButtonElement>(`[role=log] button[aria-label="chatbot.rating.${value}"]`);
+      // Every bot message has its pair (owner 2026-12-05): the menu ('pick' with its replies) and 'bye'.
+      expect(thumb('up')).toHaveLength(2);
+      // On the answer's time line, 👎 then 👍 (owner sketch 2026-12-05).
+      const group = thumb('up')[1]!.closest('[role=group]')!;
+      expect([...group.querySelectorAll('button')].map((b) => b.getAttribute('aria-label'))).toEqual([
+        'chatbot.rating.down',
+        'chatbot.rating.up',
+      ]);
+      expect(group.parentElement?.querySelector('time')).not.toBeNull();
+      await act(async () => {
+        fireEvent.click(thumb('down')[1]!);
         await new Promise((r) => setTimeout(r, 30));
       });
-    const csatTurns = (turns: ChatTurnRecord[]) => turns.flatMap((t) => (t.input?.csat ? [t.input.csat] : []));
-    const composer = () => document.querySelector<HTMLTextAreaElement>('textarea[name=message]');
-    const log = () => document.querySelector('[role=log]')?.textContent ?? '';
-
-    it('poor score: the bot asks what went wrong; the next typed message is the comment; thanks; the chat stays open', async () => {
-      const turns: ChatTurnRecord[] = [];
-      const view = await reachEnd(turns);
-      expect(log()).toContain('csat.question');
-      expect(['csat.scores.1', 'csat.scores.2', 'csat.scores.3'].map((k) => button(k) !== undefined)).toEqual([true, true, true]);
-      expect(composer()?.disabled).toBe(true);
-      await click('csat.scores.1');
-      expect(csatTurns(turns)).toEqual([{ score: 1 }]);
-      expect(button('csat.scores.2')).toBeUndefined();
-      expect(log()).toContain('csat.commentQuestion');
-      const field = composer();
-      expect(field).not.toBeNull();
-      expect(field!.getAttribute('aria-label')).toBe('chatbot.csat.comment');
-      expect(field!.maxLength).toBe(500);
-      expect(document.activeElement).toBe(field);
-      expect(button('chatbot.csat.skip')).toBeDefined();
+      expect(thumb('down')[1]?.getAttribute('aria-pressed')).toBe('true');
       await act(async () => {
-        field!.value = '  Wrong product  ';
-        fireEvent.input(field!);
-        fireEvent.keyDown(field!, { key: 'Enter' });
-        await new Promise((r) => setTimeout(r, 50));
+        fireEvent.click(thumb('up')[1]!);
+        await new Promise((r) => setTimeout(r, 30));
       });
-      expect(csatTurns(turns)).toEqual([{ score: 1 }, { score: 1, comment: 'Wrong product' }]);
-      expect(log()).toContain('Wrong product');
-      // A comment: thanks for the feedback (not for the score).
-      expect(log()).toContain('csat.commentThanks');
-      expect(composer()?.disabled).toBe(true);
-      expect(composer()?.getAttribute('placeholder')).toBe('chatbot.typeEnded');
-      expect(button('chatbot.csat.skip')).toBeUndefined();
-      expect(useOverlayStore.getState().isChatOpen).toBe(true);
-      view.unmount();
-    }, 10000);
-
-    // Regression (UAT 2026-12-01 N1): a guest tree has no freeText; the comment's send left typing
-    // open while the bot ran, outside the comment step, and the composer threw on render
-    // ("typing is open outside a prompt node…"): the whole page crashed.
-    it('poor score comment works on a tree without freeText (guest audience): no throw, stored, thanks', async () => {
-      const guestOnly: ChatTenant = {
-        ...tenant,
-        tree: { version: tenant.tree.version, roots: tenant.tree.roots, nodes: tenant.tree.nodes },
-      };
-      const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const turns: ChatTurnRecord[] = [];
-      const view = await reachEnd(turns, guestOnly);
-      await click('csat.scores.1');
-      await waitFor(() => expect(composer()?.getAttribute('aria-label')).toBe('chatbot.csat.comment'));
-      const field = composer()!;
-      await act(async () => {
-        field.value = 'Too slow';
-        fireEvent.input(field);
-        fireEvent.keyDown(field, { key: 'Enter' });
-      });
-      await waitFor(() => expect(log()).toContain('csat.commentThanks'));
-      expect(csatTurns(turns)).toEqual([{ score: 1 }, { score: 1, comment: 'Too slow' }]);
-      expect(composer()?.disabled).toBe(true);
-      expect(errors.mock.calls.flat().join(' ')).not.toContain('has no freeText');
-      errors.mockRestore();
-      view.unmount();
-    }, 10000);
-
-    it('good score: thanks, no comment asked', async () => {
-      const turns: ChatTurnRecord[] = [];
-      const view = await reachEnd(turns);
-      await click('csat.scores.3');
-      expect(csatTurns(turns)).toEqual([{ score: 3 }]);
-      expect(log()).toContain('csat.thanks');
-      expect(log()).not.toContain('csat.commentQuestion');
-      expect(composer()?.disabled).toBe(true);
-      view.unmount();
-    }, 10000);
-
-    it('skip after a poor score: thanks, no comment stored; the new conversation starts clean', async () => {
-      const turns: ChatTurnRecord[] = [];
-      const view = await reachEnd(turns);
-      await click('csat.scores.2');
-      await click('chatbot.csat.skip');
-      expect(csatTurns(turns)).toEqual([{ score: 2 }]);
-      expect(log()).toContain('csat.thanks');
-      expect(composer()?.disabled).toBe(true);
-      // No restart mid-conversation; once it is over, "new conversation" starts a clean one.
-      expect(document.querySelector('button[aria-label="chatbot.restart"]')).toBeNull();
-      await act(async () => {
-        const fresh = [...document.querySelectorAll<HTMLButtonElement>('[role=log] button')].find(
-          (b) => b.textContent === 'chatbot.newConversation'
-        );
-        fireEvent.click(fresh!);
-        await new Promise((r) => setTimeout(r, 100));
-      });
-      expect(log()).not.toContain('csat.');
-      view.unmount();
-    }, 10000);
-
-    it('the visitor bubble shows its time and ticks (clock until saved, then two once answered)', async () => {
-      const turns: ChatTurnRecord[] = [];
-      const view = await reachEnd(turns);
-      const visitor = document.querySelector('[role=log] article[data-actor=user]');
-      expect(visitor?.querySelector('time')?.textContent).not.toBe('');
-      // onTurn returned nothing: saved at once; the bot answered.
-      expect(visitor?.textContent).toContain('chatbot.ticks.answered');
+      expect(turns.flatMap((x) => (x.input?.ratedSeq !== undefined ? [x.input.rating] : []))).toEqual([
+        'down',
+        'up',
+      ]);
       view.unmount();
     }, 10000);
   });
@@ -713,6 +697,11 @@ describe('ChatWidget', () => {
           menu: {
             kind: 'menu',
             text: { key: 'q' },
+            choices: [{ id: 'go', label: { key: 'go' }, next: 'wide' }],
+          },
+          wide: {
+            kind: 'menu',
+            text: { key: 'w' },
             choices: ['a', 'b', 'c', 'd'].map((id) => ({ id, label: { key: id }, next: 'bye' })),
           },
         },
@@ -721,7 +710,13 @@ describe('ChatWidget', () => {
     const view = render(
       <ChatWidget tenant={wide} facts={{ signedIn: false }} title={{ key: 't' }} launcherLabel={{ key: 'l' }} avatar={() => null} defaultOpen />
     );
-    await settle(100);
+    // The welcome's chips first (W7), then the wide menu in the transcript.
+    await waitFor(() => expect(logButton('go')).toBeDefined());
+    await act(async () => {
+      fireEvent.click(logButton('go')!);
+      await new Promise((r) => setTimeout(r, 100));
+    });
+    await waitFor(() => expect(logButton('chatbot.options')).toBeDefined());
     const panel = document.querySelector('[role=dialog]')!;
     expect([...panel.querySelectorAll('button')].some((b) => b.textContent === 'a')).toBe(false);
     const options = [...panel.querySelectorAll('button')].find((b) => b.textContent === 'chatbot.options');
@@ -739,7 +734,26 @@ describe('ChatWidget', () => {
       fireEvent.click([...sheet!.querySelectorAll('[role=listitem] button')][2]!);
       await new Promise((r) => setTimeout(r, 100));
     });
-    expect(document.querySelector('[role=log] article[data-actor=user]')?.textContent).toContain('c');
+    await waitFor(() => expect(document.querySelector('[role=log]')?.textContent).toContain('bye'));
+    // Answered, the list menu folds too; « Change answer » opens its list again, the pick marked.
+    expect(logButton('chatbot.options')).toBeUndefined();
+    // Two folded menus now (the welcome's and the list): the list's link is the last.
+    const links = [...document.querySelectorAll<HTMLButtonElement>('[role=log] button')].filter(
+      (b) => b.textContent === 'chatbot.changeAnswer'
+    );
+    expect(links).toHaveLength(2);
+    expect(links[1]!.getAttribute('aria-haspopup')).toBe('dialog');
+    await act(async () => {
+      fireEvent.click(links[1]!);
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    const again = [...document.querySelectorAll('[role=dialog]')].find((d) => d !== panel);
+    expect([...again!.querySelectorAll('[role=listitem] button')].map((b) => b.textContent)).toEqual([
+      'a',
+      'b',
+      'cchatbot.picked',
+      'd',
+    ]);
     view.unmount();
   }, 10000);
 
@@ -788,6 +802,21 @@ describe('ChatWidget', () => {
     };
     const log = () => document.querySelector<HTMLElement>('[role=log]');
     const scrollButton = () => document.querySelector('button[aria-label="chatbot.scrollDown"]');
+    /** Opens on a lookup's answer (an error line): the transcript, not the welcome layout (W7). */
+    const lookupFirst: ChatTenant = {
+      ...tenant,
+      tree: {
+        ...tenant.tree,
+        welcome: { public: 'look' },
+        nodes: {
+          ...tenant.tree.nodes,
+          look: { kind: 'resolve', resolver: 'look', level: 'L2', next: 'bye', onError: 'bye' },
+        },
+      },
+    };
+    const resolvers = {
+      look: async () => ({ outputs: [{ type: 'error' as const, text: { key: 'oops' } }] }),
+    };
     const openAndWait = async () => {
       act(() => useOverlayStore.getState().openChat());
       await waitFor(() => expect(log()?.querySelectorAll('article').length).toBeGreaterThan(0));
@@ -797,7 +826,7 @@ describe('ChatWidget', () => {
       setup();
       setPhone(false);
       const view = render(
-        <ChatWidget tenant={tenant} facts={{ signedIn: false }} title={{ key: 't' }} launcherLabel={{ key: 'l' }} avatar={() => null} />
+        <ChatWidget tenant={lookupFirst} resolvers={resolvers} facts={{ signedIn: false }} title={{ key: 't' }} launcherLabel={{ key: 'l' }} avatar={() => null} />
       );
       await openAndWait();
       await waitFor(() => expect(log()!.scrollTop).toBe(1000));
@@ -820,7 +849,7 @@ describe('ChatWidget', () => {
       setup();
       setPhone(false);
       const view = render(
-        <ChatWidget tenant={tenant} facts={{ signedIn: false }} title={{ key: 't' }} launcherLabel={{ key: 'l' }} avatar={() => null} />
+        <ChatWidget tenant={lookupFirst} resolvers={resolvers} facts={{ signedIn: false }} title={{ key: 't' }} launcherLabel={{ key: 'l' }} avatar={() => null} />
       );
       await openAndWait();
       await waitFor(() => expect(resized.length).toBeGreaterThan(0));
@@ -840,6 +869,33 @@ describe('ChatWidget', () => {
       teardown();
     }, 10000);
 
+    // UAT 2026-12-05: the welcome overflowed a docked panel and the log scrolled to its bottom,
+    // the large avatar cut off under the header.
+    it('the welcome layout reads from the top: never bottom-followed; the first pick goes to the bottom', async () => {
+      setup();
+      setPhone(false);
+      const view = render(
+        <ChatWidget tenant={tenant} facts={{ signedIn: false }} title={{ key: 't' }} launcherLabel={{ key: 'l' }} avatar={() => null} />
+      );
+      await openAndWait();
+      expect(document.querySelector('[data-chat-welcome]')).not.toBeNull();
+      // Docked desktop panel: compact 36px chips.
+      expect(logButton('a')!.style.minHeight).toBe('calc(0.75 * var(--touch-target))');
+      await waitFor(() => expect(resized.length).toBeGreaterThan(0));
+      expect(log()!.scrollTop).toBe(0);
+      metrics.scrollHeight = 1400;
+      act(() => resized.forEach((callback) => callback()));
+      expect(log()!.scrollTop).toBe(0);
+      expect(scrollButton()).toBeNull();
+      await act(async () => {
+        fireEvent.click(logButton('a')!);
+        await new Promise((r) => setTimeout(r, 100));
+      });
+      await waitFor(() => expect(log()!.scrollTop).toBe(1400));
+      view.unmount();
+      teardown();
+    }, 10000);
+
     // Regression (UAT 2026-12-01 N5 / C3): the event of the log's own scroll to the bottom arrived
     // after more content (the follow-up menu under result cards) was added: not at the bottom any
     // more, it unpinned the log, and the last menu stayed under the typing bar.
@@ -847,7 +903,7 @@ describe('ChatWidget', () => {
       setup();
       setPhone(false);
       const view = render(
-        <ChatWidget tenant={tenant} facts={{ signedIn: false }} title={{ key: 't' }} launcherLabel={{ key: 'l' }} avatar={() => null} />
+        <ChatWidget tenant={lookupFirst} resolvers={resolvers} facts={{ signedIn: false }} title={{ key: 't' }} launcherLabel={{ key: 'l' }} avatar={() => null} />
       );
       await openAndWait();
       await waitFor(() => expect(resized.length).toBeGreaterThan(0));
@@ -882,9 +938,8 @@ describe('ChatWidget', () => {
     const view = render(
       <ChatWidget tenant={tenant} facts={{ signedIn: false }} title={{ key: 't' }} launcherLabel={{ key: 'l' }} avatar={() => null} defaultOpen />
     );
-    const reply = () => [...document.querySelectorAll<HTMLElement>('[role=log] button')].find((b) => b.textContent === 'a');
-    await waitFor(() => expect(reply()).toBeDefined());
-    const bubble = reply()!.closest('[role=group]')!.parentElement!;
+    await pickThenReopen();
+    const bubble = logButton('cart')!.closest('[role=toolbar]')!.parentElement!;
     expect(document.querySelector('[role=log] [aria-haspopup=menu]')).toBeNull();
     const menu = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
     bubble.dispatchEvent(menu);
@@ -899,9 +954,9 @@ describe('ChatWidget', () => {
     const view = render(
       <ChatWidget tenant={tenant} facts={{ signedIn: false }} title={{ key: 't' }} launcherLabel={{ key: 'l' }} avatar={() => null} defaultOpen />
     );
-    const reply = () => [...document.querySelectorAll<HTMLElement>('[role=log] button')].find((b) => b.textContent === 'a');
-    await waitFor(() => expect(reply()).toBeDefined());
-    const group = reply()!.closest('[role=group]')!;
+    await pickThenReopen();
+    const reply = () => logButton('cart');
+    const group = reply()!.closest('[role=toolbar]')!;
     const bubble = group.parentElement!;
     const row = bubble.parentElement!;
     expect(row.style.width).toBe('85%');
@@ -925,8 +980,607 @@ describe('ChatWidget', () => {
       choice()!.focus();
       fireEvent.click(choice()!);
     });
-    await waitFor(() => expect(document.querySelector('[role=log] article[data-actor=user]')).not.toBeNull());
+    await waitFor(() => expect(document.querySelector('[role=log]')?.textContent).toContain('bye'));
     expect(document.querySelector('[role=tooltip]')).toBeNull();
+    view.unmount();
+  }, 10000);
+});
+
+/** A menu with two answers that both stay in the chat, and a third that ends its branch too. */
+const twoWays: ChatTenant = {
+  ...tenant,
+  tree: {
+    ...tenant.tree,
+    nodes: {
+      ...tenant.tree.nodes,
+      menu: {
+        kind: 'menu',
+        text: { key: 'q' },
+        choices: [
+          { id: 'yes', label: { key: 'yes' }, next: 'pro' },
+          { id: 'no', label: { key: 'no' }, next: 'bye' },
+          { id: 'maybe', label: { key: 'maybe' }, next: 'bye' },
+        ],
+      },
+      pro: { kind: 'message', text: { key: 'pro' } },
+    },
+  },
+};
+
+const clickLog = async (text: string) => {
+  await waitFor(() => expect(logButton(text)).toBeDefined());
+  await act(async () => {
+    fireEvent.click(logButton(text)!);
+    await new Promise((r) => setTimeout(r, 100));
+  });
+};
+
+describe('ChatWidget answered menus (W4), keyboard (W6), welcome (W7)', () => {
+  it('an answered menu folds to its latest pick; « Change answer » reopens it, only the latest pick ticked', async () => {
+    setPhone(false);
+    const view = render(
+      <ChatWidget tenant={twoWays} facts={{ signedIn: false }} title={{ key: 't' }} launcherLabel={{ key: 'l' }} avatar={() => null} defaultOpen />
+    );
+    await clickLog('yes');
+    await waitFor(() => expect(document.querySelector('[role=log]')?.textContent).toContain('pro'));
+    // Folded: one line, the pick and the link; the other replies are gone.
+    expect(logButton('no')).toBeUndefined();
+    expect(document.querySelector('[role=log] [role=toolbar]')).toBeNull();
+    await act(async () => {
+      fireEvent.click(logButton('chatbot.changeAnswer')!);
+    });
+    // Reopened: every reply, the pick marked and holding the focus (the link is gone).
+    expect(logButton('chatbot.changeAnswer')).toBeUndefined();
+    expect(document.activeElement).toBe(logButton('yeschatbot.picked'));
+    await clickLog('no');
+    await waitFor(() => expect(document.querySelector('[role=log]')?.textContent).toContain('bye'));
+    // The new branch ran at the bottom; the menu folded again to the new pick, one tick only.
+    const log = document.querySelector('[role=log]')!;
+    expect(log.textContent).toContain('nochatbot.pickedchatbot.changeAnswer');
+    expect(log.textContent!.match(/chatbot\.picked/g)).toHaveLength(1);
+    expect(log.textContent!.indexOf('pro')).toBeLessThan(log.textContent!.indexOf('bye'));
+    view.unmount();
+  }, 10000);
+
+  it('one tab stop per menu (the toolbar; a reopened menu focuses the picked reply); arrows, Home and End move inside it; a folded menu exposes only its link', async () => {
+    setPhone(false);
+    const view = render(
+      <ChatWidget tenant={twoWays} facts={{ signedIn: false }} title={{ key: 't' }} launcherLabel={{ key: 'l' }} avatar={() => null} defaultOpen />
+    );
+    // The welcome's chips: an APG toolbar (Radix): the toolbar is the one tab stop and hands the focus to the first reply.
+    await waitFor(() => expect(logButton('yes')).toBeDefined());
+    const chips = logButton('yes')!.closest('[role=toolbar]')!;
+    expect(chips.getAttribute('aria-label')).toBe('q');
+    // Radix moves the focus in a timeout after the key.
+    const key = (name: string) =>
+      act(async () => {
+        fireEvent.keyDown(document.activeElement!, { key: name });
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    const stops = () =>
+      [...document.querySelectorAll<HTMLButtonElement>('[role=log] [role=toolbar] button')].map((b) => b.tabIndex);
+    expect(chips.tabIndex).toBe(0);
+    expect(stops()).toEqual([-1, -1, -1]);
+    act(() => chips.focus());
+    expect(document.activeElement).toBe(logButton('yes'));
+    expect(stops()).toEqual([0, -1, -1]);
+    await key('ArrowRight');
+    expect(document.activeElement).toBe(logButton('no'));
+    expect(stops()).toEqual([-1, 0, -1]);
+    await key('End');
+    expect(document.activeElement).toBe(logButton('maybe'));
+    await key('ArrowDown'); // horizontal chips: Up / Down do not move
+    expect(document.activeElement).toBe(logButton('maybe'));
+    await key('ArrowRight'); // wraps to the first
+    expect(document.activeElement).toBe(logButton('yes'));
+    await key('Home');
+    expect(document.activeElement).toBe(logButton('yes'));
+    await clickLog('no');
+    await waitFor(() => expect(document.querySelector('[role=log]')?.textContent).toContain('bye'));
+    // Folded: its only control is « Change answer », a normal tab stop.
+    expect(document.querySelectorAll('[role=log] [role=toolbar]')).toHaveLength(0);
+    expect(logButton('chatbot.changeAnswer')!.tabIndex).toBe(0);
+    await act(async () => {
+      fireEvent.click(logButton('chatbot.changeAnswer')!);
+    });
+    // Reopened: a vertical toolbar, the picked reply its tab stop; Up moves to the previous reply.
+    const toolbar = document.querySelector('[role=log] [role=toolbar]')!;
+    expect(toolbar.getAttribute('aria-orientation')).toBe('vertical');
+    expect(stops()).toEqual([-1, 0, -1]);
+    await key('ArrowUp');
+    expect(document.activeElement).toBe(logButton('yes'));
+    view.unmount();
+  }, 10000);
+
+  it('opens on the welcome layout until the visitor acts: avatar large, name, text, its rating, chips', async () => {
+    setPhone(true);
+    const placements: string[] = [];
+    const view = render(
+      <ChatWidget
+        tenant={tenant}
+        facts={{ signedIn: false }}
+        title={{ key: 't' }}
+        launcherLabel={{ key: 'l' }}
+        avatar={({ placement }) => {
+          placements.push(placement);
+          return <span data-avatar={placement} />;
+        }}
+        defaultOpen
+      />
+    );
+    await waitFor(() => expect(document.querySelector('[data-chat-welcome]')?.textContent).toContain('q'));
+    const welcome = document.querySelector<HTMLElement>('[data-chat-welcome]')!;
+    // The host's large avatar (its launcher placement) and the bot's name as the heading.
+    expect(welcome.querySelector('[data-avatar=launcher]')).not.toBeNull();
+    expect(welcome.querySelector('h3')?.textContent).toBe('t');
+    // The welcome message can be rated (every bot message, D8), its pair under the text.
+    expect(welcome.querySelector('button[aria-label="chatbot.rating.up"]')).not.toBeNull();
+    // The root menu's replies as chips; no bubble yet.
+    expect(welcome.querySelector('[role=toolbar]')?.textContent).toBe('acart');
+    // Phone (touch): chips at the full touch-target height (36px only in the docked desktop panel).
+    expect(welcome.querySelector<HTMLElement>('[role=toolbar] button')!.style.minHeight).toBe('var(--touch-target)');
+    expect(document.querySelectorAll('[role=log] article')).toHaveLength(1);
+    await clickLog('a');
+    await waitFor(() => expect(document.querySelector('[role=log]')?.textContent).toContain('bye'));
+    // The first tap switches to the transcript: the welcome message is a bubble, folded to the pick.
+    expect(document.querySelector('[data-chat-welcome]')).toBeNull();
+    expect(document.querySelector('[role=log] article')?.textContent).toMatch(/^tq.*achatbot\.pickedchatbot\.changeAnswer$/);
+    view.unmount();
+  }, 10000);
+
+  it('out of scope: its line and one hand-over button; typing stays open; the button runs the hand-over and folds', async () => {
+    setPhone(false);
+    const contact = vi.fn();
+    const view = render(
+      <ChatWidget
+        tenant={{ ...twoWays, tree: { ...twoWays.tree, replies: { contactButton: [{ key: 'write' }] } } }}
+        facts={{ signedIn: true }}
+        router={async () => ({ target: CHAT_ROUTE.OUT_OF_SCOPE, confidence: 0.9 })}
+        contactAction="contact"
+        actions={{ contact }}
+        title={{ key: 't' }}
+        launcherLabel={{ key: 'l' }}
+        avatar={() => null}
+        defaultOpen
+      />
+    );
+    await waitFor(() => expect(document.querySelector('[data-chat-welcome]')).not.toBeNull());
+    const field = document.querySelector<HTMLTextAreaElement>('textarea[name=message]')!;
+    await act(async () => {
+      field.value = 'do you sell bags?';
+      fireEvent.input(field);
+      fireEvent.keyDown(field, { key: 'Enter' });
+      await new Promise((r) => setTimeout(r, 100));
+    });
+    const reply = () =>
+      [...document.querySelectorAll<HTMLElement>('[role=log] article')].find((a) =>
+        a.textContent?.includes('chatbot.replies.outOfScope')
+      )!;
+    await waitFor(() => expect(reply()).toBeDefined());
+    const rows = () => [...reply().querySelectorAll('[role=toolbar]')];
+    expect(rows().map((row) => row.textContent)).toEqual(['write']);
+    // Typing stays open: the visitor stays at the menu.
+    expect(field.disabled).toBe(false);
+    await act(async () => {
+      fireEvent.click(rows()[0]!.querySelector('button')!);
+      await new Promise((r) => setTimeout(r, 100));
+    });
+    expect(contact).toHaveBeenCalledTimes(1);
+    // The hand-over closed the panel (every chat action does): open it again.
+    act(() => useOverlayStore.getState().openChat());
+    await waitFor(() => expect(reply()).toBeDefined());
+    expect(rows()).toHaveLength(0);
+    expect(reply().textContent).toContain('writechatbot.pickedchatbot.changeAnswer');
+    view.unmount();
+  }, 10000);
+
+  it('blocked: the blocked reply, and the typing field closes for the rest of the conversation', async () => {
+    setPhone(false);
+    const router = vi.fn(async () => ({ target: CHAT_ROUTE.BLOCKED, confidence: null }));
+    const view = render(
+      <ChatWidget
+        tenant={twoWays}
+        facts={{ signedIn: true }}
+        router={router}
+        title={{ key: 't' }}
+        launcherLabel={{ key: 'l' }}
+        avatar={() => null}
+        defaultOpen
+      />
+    );
+    await waitFor(() => expect(document.querySelector('[data-chat-welcome]')).not.toBeNull());
+    const field = document.querySelector<HTMLTextAreaElement>('textarea[name=message]')!;
+    await act(async () => {
+      field.value = 'again';
+      fireEvent.input(field);
+      fireEvent.keyDown(field, { key: 'Enter' });
+      await new Promise((r) => setTimeout(r, 100));
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[role=log]')?.textContent).toContain('chatbot.blocked.text')
+    );
+    const after = document.querySelector<HTMLTextAreaElement>('textarea[name=message]')!;
+    expect(after.disabled).toBe(true);
+    expect(after.getAttribute('placeholder')).toBe('chatbot.typeClosed');
+    expect(router).toHaveBeenCalledTimes(1);
+    view.unmount();
+  }, 10000);
+
+  it('a menu shown twice: « Change answer » on the first copy marks that copy, the second stays open', async () => {
+    setPhone(false);
+    const twice: ChatTenant = {
+      ...twoWays,
+      tree: {
+        ...twoWays.tree,
+        nodes: { ...twoWays.tree.nodes, pro: { kind: 'message', text: { key: 'pro' }, next: 'menu' } },
+      },
+    };
+    const view = render(
+      <ChatWidget tenant={twice} facts={{ signedIn: false }} title={{ key: 't' }} launcherLabel={{ key: 'l' }} avatar={() => null} defaultOpen />
+    );
+    await clickLog('yes');
+    const toolbars = () => [...document.querySelectorAll('[role=log] [role=toolbar]')];
+    // The root again (« Anything else? »): its second copy open, the first folded to « yes ».
+    await waitFor(() => expect(toolbars()).toHaveLength(1));
+    await act(async () => {
+      fireEvent.click(logButton('chatbot.changeAnswer')!);
+    });
+    expect(toolbars()).toHaveLength(2);
+    await act(async () => {
+      fireEvent.click([...toolbars()[0]!.querySelectorAll('button')].find((b) => b.textContent === 'no')!);
+      await new Promise((r) => setTimeout(r, 100));
+    });
+    await waitFor(() => expect(document.querySelector('[role=log]')?.textContent).toContain('bye'));
+    // The first copy folded to its new answer; the second copy is untouched, still open.
+    const log = document.querySelector('[role=log]')!;
+    expect(log.textContent).toContain('nochatbot.pickedchatbot.changeAnswer');
+    expect(log.textContent!.match(/chatbot\.picked/g)).toHaveLength(1);
+    expect(toolbars().map((row) => row.textContent)).toEqual(['yesnomaybe']);
+    view.unmount();
+  }, 10000);
+
+  for (const stored of [false, true]) {
+    it(`while the conversation opens, only the typing dots; then ${stored ? 'the resumed transcript' : 'the welcome'}, no layout in between`, async () => {
+      setPhone(false);
+      let resolve: (found: ChatResume | null) => void = () => {};
+      const view = render(
+        <ChatWidget
+          tenant={tenant}
+          facts={{ signedIn: false }}
+          title={{ key: 't' }}
+          launcherLabel={{ key: 'l' }}
+          avatar={() => null}
+          conversation={{ open: () => new Promise((r) => (resolve = r)) }}
+          defaultOpen
+        />
+      );
+      const log = () => document.querySelector('[role=log]');
+      await waitFor(() => expect(log()).not.toBeNull());
+      // Nothing starts while it opens: neither layout, only the dots.
+      await settle(150);
+      expect(document.querySelector('[data-chat-welcome]')).toBeNull();
+      expect(log()!.querySelectorAll('article')).toHaveLength(0);
+      expect(log()!.querySelector('[aria-label="chatbot.status.typing"]')).not.toBeNull();
+      await act(async () => {
+        resolve(stored ? resumed() : null);
+        await new Promise((r) => setTimeout(r, 50));
+      });
+      if (stored) {
+        expect(document.querySelector('[data-chat-welcome]')).toBeNull();
+        expect(log()!.textContent).toContain('bye');
+        // Resumed, not restarted: the welcome menu is not said again.
+        expect(log()!.querySelectorAll('article')).toHaveLength(2);
+      } else {
+        await waitFor(() => expect(document.querySelector('[data-chat-welcome]')).not.toBeNull());
+      }
+      expect(log()!.querySelector('[aria-label="chatbot.status.typing"]')).toBeNull();
+      view.unmount();
+    }, 10000);
+  }
+
+  it('a typed message also leaves the welcome; a returning visitor sees the transcript', async () => {
+    setPhone(false);
+    const view = render(
+      <ChatWidget
+        tenant={tenant}
+        facts={{ signedIn: true }}
+        router={async () => ({ target: CHAT_ROUTE.UNCLEAR, confidence: 0.9 })}
+        title={{ key: 't' }}
+        launcherLabel={{ key: 'l' }}
+        avatar={() => null}
+        defaultOpen
+      />
+    );
+    await waitFor(() => expect(document.querySelector('[data-chat-welcome]')).not.toBeNull());
+    const field = document.querySelector<HTMLTextAreaElement>('textarea[name=message]')!;
+    await act(async () => {
+      field.value = 'hello';
+      fireEvent.input(field);
+      fireEvent.keyDown(field, { key: 'Enter' });
+      await new Promise((r) => setTimeout(r, 100));
+    });
+    await waitFor(() => expect(document.querySelector('[role=log]')?.textContent).toContain('hello'));
+    expect(document.querySelector('[data-chat-welcome]')).toBeNull();
+    view.unmount();
+    act(() => closeOverlays());
+    // A returning visitor: another page load (the store's engine is per page, not per mount).
+    await act(() => resetChatbotStore());
+
+    const returning = render(
+      <ChatWidget
+        tenant={tenant}
+        facts={{ signedIn: false }}
+        title={{ key: 't' }}
+        launcherLabel={{ key: 'l' }}
+        avatar={() => null}
+        conversation={{ open: async () => resumed() }}
+        defaultOpen
+      />
+    );
+    await waitFor(() => expect(document.querySelector('[role=log]')?.textContent).toContain('bye'));
+    expect(document.querySelector('[data-chat-welcome]')).toBeNull();
+    returning.unmount();
+  }, 10000);
+});
+
+describe('ChatWidget « New conversation »', () => {
+  const newButton = () =>
+    document.querySelector<HTMLButtonElement>('[role=dialog] header button[aria-label="chatbot.newConversation"]');
+
+  it('disabled until the visitor acts; then saves first (onNewConversation), restarts, keeps the turns', async () => {
+    setPhone(false);
+    const order: string[] = [];
+    const turns: ChatTurnRecord[] = [];
+    const view = render(
+      <ChatWidget
+        tenant={tenant}
+        facts={{ signedIn: false }}
+        title={{ key: 't' }}
+        launcherLabel={{ key: 'l' }}
+        avatar={() => null}
+        onTurn={(turn) => {
+          turns.push(turn);
+          order.push(`turn ${turn.seq}`);
+        }}
+        onNewConversation={async () => {
+          order.push('saved');
+        }}
+        defaultOpen
+      />
+    );
+    await waitFor(() => expect(logButton('a')).toBeDefined());
+    // The welcome only: nothing to restart.
+    expect(newButton()!.disabled).toBe(true);
+    await act(async () => {
+      fireEvent.click(logButton('a')!);
+      await new Promise((r) => setTimeout(r, 100));
+    });
+    await waitFor(() => expect(newButton()!.disabled).toBe(false));
+    const before = turns[0]!.conversationId;
+    const kept = turns.length;
+    order.length = 0;
+    await act(async () => {
+      fireEvent.click(newButton()!);
+      await new Promise((r) => setTimeout(r, 100));
+    });
+    expect(order).toEqual(['saved', 'turn 1']);
+    expect(turns[kept]!.input).toBeUndefined();
+    expect(turns.slice(0, kept).every((turn) => turn.conversationId === before)).toBe(true);
+    expect(turns[kept]!.conversationId).not.toBe(before);
+    // A new conversation: the welcome again, nothing to restart, focus back in the panel.
+    await waitFor(() => expect(document.querySelector('[data-chat-welcome]')).not.toBeNull());
+    expect(newButton()!.disabled).toBe(true);
+    expect(document.querySelector('[role=dialog]')!.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(newButton());
+    view.unmount();
+  }, 10000);
+
+  it('a resumed conversation is something to restart: New clears it from view, the welcome starts', async () => {
+    setPhone(false);
+    const view = render(
+      <ChatWidget
+        tenant={tenant}
+        facts={{ signedIn: false }}
+        title={{ key: 't' }}
+        launcherLabel={{ key: 'l' }}
+        avatar={() => null}
+        conversation={{ open: async () => resumed() }}
+        defaultOpen
+      />
+    );
+    await waitFor(() => expect(document.querySelector('[role=log]')!.textContent).toContain('bye'));
+    await waitFor(() => expect(newButton()!.disabled).toBe(false));
+    await act(async () => {
+      fireEvent.click(newButton()!);
+      await new Promise((r) => setTimeout(r, 100));
+    });
+    await waitFor(() => expect(document.querySelector('[data-chat-welcome]')).not.toBeNull());
+    expect(document.querySelector('[role=log]')!.textContent).not.toContain('bye');
+    view.unmount();
+  }, 10000);
+
+  it('disabled while the conversation opens', async () => {
+    setPhone(false);
+    const view = render(
+      <ChatWidget
+        tenant={tenant}
+        facts={{ signedIn: false }}
+        title={{ key: 't' }}
+        launcherLabel={{ key: 'l' }}
+        avatar={() => null}
+        conversation={{ open: () => new Promise(() => {}) }}
+        defaultOpen
+      />
+    );
+    await waitFor(() => expect(newButton()).not.toBeNull());
+    await settle(150);
+    expect(newButton()!.disabled).toBe(true);
+    view.unmount();
+  }, 10000);
+
+  it('a failed save step is reported and the conversation does not restart', async () => {
+    setPhone(false);
+    const onError = vi.fn();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const view = render(
+      <ChatWidget
+        tenant={tenant}
+        facts={{ signedIn: false }}
+        title={{ key: 't' }}
+        launcherLabel={{ key: 'l' }}
+        avatar={() => null}
+        onNewConversation={() => Promise.reject(new Error('flush failed'))}
+        onError={onError}
+        defaultOpen
+      />
+    );
+    await waitFor(() => expect(logButton('a')).toBeDefined());
+    await act(async () => {
+      fireEvent.click(logButton('a')!);
+      await new Promise((r) => setTimeout(r, 100));
+    });
+    await waitFor(() => expect(newButton()!.disabled).toBe(false));
+    await act(async () => {
+      fireEvent.click(newButton()!);
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    errorSpy.mockRestore();
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'flush failed' }));
+    expect(document.querySelector('[data-chat-welcome]')).toBeNull();
+    view.unmount();
+  }, 10000);
+});
+
+describe('ChatWidget History (past conversations)', () => {
+  const header = (label: string) =>
+    document.querySelector<HTMLButtonElement>(`[role=dialog] header button[aria-label="${label}"]`);
+  const field = () => document.querySelector<HTMLTextAreaElement>('textarea[name=message]')!;
+  const old = '2026-11-01T10:00:00.000Z';
+  const rows: ChatConversationSummary[] = [
+    // The current conversation: left out.
+    { conversationId: 'stored', startedAt: old, lastAt: old, audience: 'public', opening: { type: 'text', text: { key: 'a' } } },
+    ...Array.from({ length: 6 }, (_, i): ChatConversationSummary => ({
+      conversationId: `old${i}`,
+      startedAt: old,
+      lastAt: old,
+      audience: null,
+      opening: { type: 'userText', value: `typed ${i}` },
+    })),
+  ];
+
+  it('no History button without `history`', async () => {
+    setPhone(false);
+    const view = render(
+      <ChatWidget tenant={tenant} facts={{ signedIn: false }} title={{ key: 't' }} launcherLabel={{ key: 'l' }} avatar={() => null} defaultOpen />
+    );
+    await waitFor(() => expect(header('chatbot.close')).not.toBeNull());
+    expect(header('chatbot.history.open')).toBeNull();
+    view.unmount();
+  }, 10000);
+
+  it('lists the past ones (current left out, at most 5), opens one read-only, rates it, comes back', async () => {
+    setPhone(false);
+    const turns: ChatTurnRecord[] = [];
+    const list = vi.fn(async () => rows);
+    const read = vi.fn(async (id: string) => {
+      const found = resumed(id);
+      return 'conversation' in found ? found.conversation.messages : [];
+    });
+    const view = render(
+      <ChatWidget
+        tenant={tenant}
+        facts={{ signedIn: false }}
+        title={{ key: 't' }}
+        launcherLabel={{ key: 'l' }}
+        avatar={() => null}
+        conversation={{ open: async () => resumed() }}
+        history={{ list, read }}
+        onTurn={(turn) => void turns.push(turn)}
+        defaultOpen
+      />
+    );
+    const log = () => document.querySelector('[role=log]')!;
+    await waitFor(() => expect(log().textContent).toContain('bye'));
+    await act(async () => {
+      fireEvent.click(header('chatbot.history.open')!);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(log().textContent).toContain('chatbot.history.title');
+    const shown = [...log().querySelectorAll('li button')].map((b) => b.textContent);
+    expect(shown).toHaveLength(5);
+    expect(shown.every((text, i) => text!.endsWith(`typed ${i}`))).toBe(true);
+    // Read-only while History shows; a back arrow at the header's start.
+    expect(field().disabled).toBe(true);
+    expect(field().placeholder).toBe('chatbot.history.readOnly');
+    expect(header('chatbot.history.back')).not.toBeNull();
+
+    await act(async () => {
+      fireEvent.click(log().querySelectorAll('li button')[1]!);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(read).toHaveBeenCalledWith('old1');
+    expect(log().textContent).toContain('bye');
+    // Menus locked: the folded pick has no « Change answer » that works.
+    const change = logButton('chatbot.changeAnswer');
+    expect(change === undefined || change.disabled).toBe(true);
+    expect(field().disabled).toBe(true);
+    const before = turns.length;
+    await act(async () => {
+      fireEvent.click(log().querySelectorAll<HTMLButtonElement>('button[aria-label="chatbot.rating.down"]')[0]!);
+    });
+    expect(turns.slice(before)).toEqual([
+      expect.objectContaining({ conversationId: 'stored', actor: 'user', input: { rating: 'down', ratedSeq: 1, ratedConversationId: 'old1' } }),
+    ]);
+    expect(log().querySelectorAll('button[aria-label="chatbot.rating.down"]')[0]!.getAttribute('aria-pressed')).toBe('true');
+
+    await act(async () => {
+      fireEvent.click(header('chatbot.history.back')!);
+    });
+    expect(header('chatbot.history.back')).toBeNull();
+    expect(log().textContent).not.toContain('chatbot.history.title');
+    expect(read).toHaveBeenCalledTimes(1);
+    view.unmount();
+  }, 10000);
+
+  it('empty and failed lists say so', async () => {
+    setPhone(false);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let fail = false;
+    const view = render(
+      <ChatWidget
+        tenant={tenant}
+        facts={{ signedIn: false }}
+        title={{ key: 't' }}
+        launcherLabel={{ key: 'l' }}
+        avatar={() => null}
+        history={{
+          list: async () => {
+            if (fail) throw new Error('read failed');
+            return rows.slice(0, 0);
+          },
+          read: async () => [],
+        }}
+        defaultOpen
+      />
+    );
+    const log = () => document.querySelector('[role=log]')!;
+    await waitFor(() => expect(header('chatbot.history.open')!.disabled).toBe(false));
+    await act(async () => {
+      fireEvent.click(header('chatbot.history.open')!);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(log().textContent).toContain('chatbot.history.empty');
+    fail = true;
+    await act(async () => {
+      fireEvent.click(header('chatbot.history.back')!);
+    });
+    await act(async () => {
+      fireEvent.click(header('chatbot.history.open')!);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(log().textContent).toContain('chatbot.history.failed');
+    errors.mockRestore();
     view.unmount();
   }, 10000);
 });
@@ -940,7 +1594,7 @@ describe('ChatWidget with a launcher mounted elsewhere (launcher={false})', () =
         title={{ key: 't' }}
         launcher={false}
         busy
-        teaser={{ text: { key: 'teaser' }, delayMs: 0, start: 'form' }}
+        teaser={{ text: { key: 'teaser' }, delayMs: 0, start: 'prompt' }}
       />
     );
     await settle(50);
@@ -951,6 +1605,6 @@ describe('ChatWidget with a launcher mounted elsewhere (launcher={false})', () =
     view.unmount();
     expect(useChatbotStore.getState().busy).toBe(false);
     expect(useChatbotStore.getState().teaser).toBeNull();
-    setChatbotLauncher({ busy: false, teaser: null });
+    setChatbot({ busy: false, teaser: null });
   });
 });

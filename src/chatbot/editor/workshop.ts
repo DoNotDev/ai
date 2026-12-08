@@ -24,7 +24,7 @@
  * @author AMBROISE PARK Consulting
  */
 
-import { CHAT_LEVELS } from '@donotdev/core';
+import { CHAT_AUDIENCES, CHAT_LEVELS } from '@donotdev/core';
 import type {
   ChatChoice,
   ChatMenuNode,
@@ -98,7 +98,7 @@ export interface ChatWorkshopCard {
   parentId: string | null;
   /** Button of the parent menu that leads here (absent when reached by `next`, or on a top card). */
   choiceId?: string;
-  /** Workshop kind; null = no kind (menu), or a node kind the workshop has no key for (ask, prompt). */
+  /** Workshop kind; null = no kind (menu), or a node kind the workshop has no key for (prompt). */
   kind: ChatWorkshopKind | null;
   /** Text key of the card's title (button label, or the node's first line); absent: no title. */
   titleKey?: string;
@@ -126,6 +126,7 @@ const choiceOf = (via: string) =>
 /** First text line key of a node (resolve: its pending line). */
 function firstTextKey(node: ChatNode): string | undefined {
   if (node.kind === 'resolve') return node.pending?.key;
+  if (node.kind === 'generate') return node.instructions[0]?.key;
   const text = node.text;
   if (text === undefined) return undefined;
   return 'key' in text ? text.key : text[0]?.key;
@@ -133,9 +134,9 @@ function firstTextKey(node: ChatNode): string | undefined {
 
 /**
  * Reads the cards of a tree: one card per node (owned by the button whose id is the node's id,
- * else by the first button or `next` reaching it, depth first from the start points), one GoTo
+ * else by the first button or `next` reaching it, depth first from the welcome steps, lowest level first), one GoTo
  * card per other button or `next` to an existing node. `onError` links are not cards. Nodes no
- * start reaches are top cards after the root card. Same tree, same cards.
+ * welcome step reaches are top cards after the root card (the lowest level's welcome). Same tree, same cards.
  *
  * @param tree - Tree
  * @returns Cards
@@ -165,7 +166,7 @@ export function getChatWorkshopTree(tree: ChatTree): ChatWorkshopTree {
   ) => {
     const node = nodes[nodeId];
     if (!node) return;
-    const titleKey = choice ? choice.label.key : firstTextKey(node);
+    const titleKey = choice ? choice.label?.key : firstTextKey(node);
     const card: ChatWorkshopCard = {
       id: nodeId,
       nodeId,
@@ -203,7 +204,7 @@ export function getChatWorkshopTree(tree: ChatTree): ChatWorkshopTree {
         parentId: nodeId,
         ...(choiceId !== undefined ? { choiceId } : {}),
         kind: 'goto',
-        ...(button ? { titleKey: button.label.key } : {}),
+        ...(button?.label ? { titleKey: button.label.key } : {}),
         children: [],
         target: link.target,
         depth: card.depth + 1,
@@ -214,9 +215,8 @@ export function getChatWorkshopTree(tree: ChatTree): ChatWorkshopTree {
   };
 
   const starts = [
-    ...tree.roots.map((root) => root.node),
+    ...CHAT_AUDIENCES.flatMap((level) => tree.welcome[level] ?? []),
     ...(tree.intents ?? []).map((intent) => intent.next),
-    ...(tree.freeText ? [tree.freeText.fallback] : []),
   ];
   for (const id of starts) if (has(id) && !placed.has(id)) place(id, null);
   // Nodes no start reaches; a node whose owner is not drawn yet waits for it (then: cycles).
@@ -365,8 +365,8 @@ function dropUnusedTexts(
 }
 
 /**
- * Starts a workshop on a tree with no start point: one root card, a menu whose text (in
- * `language`) is the greeting, as the only start point. A tree that has a start point is
+ * Starts a workshop on a tree with no welcome step: one root card, a menu whose text (in
+ * `language`) is the greeting, as the `public` welcome. A tree that has a welcome step is
  * returned as is.
  *
  * @param document - Draft
@@ -379,7 +379,7 @@ export function createChatWorkshopRoot(
   language: string,
   greeting: string
 ): ChatTreeDocument {
-  if (document.tree.roots.length > 0) return document;
+  if (Object.keys(document.tree.welcome).length > 0) return document;
   const id = Object.hasOwn(document.tree.nodes, 'start')
     ? freeChatWorkshopId(document)
     : 'start';
@@ -389,7 +389,7 @@ export function createChatWorkshopRoot(
     ...document,
     tree: {
       ...document.tree,
-      roots: [{ node: id }],
+      welcome: { public: id },
       nodes: { ...document.tree.nodes, [id]: root },
     },
     messages: {
@@ -507,7 +507,9 @@ export function setChatWorkshopKind(
       break;
     }
     case 'llm': {
-      const root = document.tree.roots[0]?.node;
+      const root = CHAT_AUDIENCES.map((level) => document.tree.welcome[level]).find(
+        (node) => node !== undefined
+      );
       if (root === undefined) throw new Error('The tree has no root card');
       node = {
         kind: 'resolve',
@@ -606,13 +608,14 @@ export function removeChatWorkshopCard(
       case 'message':
       case 'action':
       case 'resolve':
+      case 'generate':
         next = setChatNode(next, parent.nodeId, { ...parentNode, next: undefined });
         break;
-      case 'ask':
       case 'prompt':
         next = setChatNode(next, parent.nodeId, { ...parentNode, next: '' });
         break;
       case 'menu':
+      case 'propose':
         break;
     }
   }

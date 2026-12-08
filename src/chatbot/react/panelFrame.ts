@@ -18,7 +18,8 @@
  * (`.dndev-floating`: `--popover`, `--line-2` border, `--radius-floating`, `--shadow-md`), and an
  * app gives its chat window its own look by setting those same tokens on this class in its theme;
  * the transcript's wallpaper, the header and typing bar, the visitor's bubbles and the reply
- * buttons' text are `--chat-wallpaper`, `--chat-bar`, `--chat-bubble-in`, `--chat-bubble-out` and `--chat-reply`.
+ * buttons' text are `--chat-wallpaper`, `--chat-bar`, `--chat-bubble-in`, `--chat-bubble-out` and `--chat-reply`;
+ * the desktop panel's edges toward the page are `--chat-panel-border`.
  */
 export const PANEL_CLASS = 'dndev-floating dndev-chatbot-panel';
 
@@ -41,7 +42,9 @@ const panelBase = {
  * never floating with a gap. Owner decision 2026-11-30: a strip of page left visible under or
  * beside the panel reads as part of the chat (a product name under the typing field looked like
  * a chat item). Only the top-start corner stays rounded; the edges on the viewport side have no
- * corner and no border.
+ * corner and no border. The edges toward the page take `--chat-panel-border` (default a 2px
+ * `--accent` line, owner 2026-12-07: the window never merges with the app behind it; an app opts
+ * out in its theme).
  */
 export const panelDesktopStyle = {
   ...panelBase,
@@ -49,6 +52,8 @@ export const panelDesktopStyle = {
   insetBlockEnd: 0,
   width: 'min(var(--panel-width-lg), calc(100vw - var(--gap-md)))',
   height: 'min(calc(1.75 * var(--panel-width-lg)), calc(100dvh - var(--gap-md)))',
+  borderBlockStart: 'var(--chat-panel-border)',
+  borderInlineStart: 'var(--chat-panel-border)',
   borderStartEndRadius: 'var(--radius-none)',
   borderEndStartRadius: 'var(--radius-none)',
   borderEndEndRadius: 'var(--radius-none)',

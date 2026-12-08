@@ -4,16 +4,19 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import type { ChatHostContract, ChatTree } from '@donotdev/core';
+import type { ChatHostContract, ChatRouteResult, ChatTree } from '@donotdev/core';
 
 import {
   assertChatHost,
   chatHandoffActions,
+  chatLiveParams,
   findChatHostMismatches,
   validateChatContract,
 } from '../contract';
+import { CHAT_HISTORY_UNAVAILABLE } from '../history';
 import { createChatRouter } from '../route';
 import {
+  parseChatConversationSummary,
   parseChatRelease,
   parseChatStoredTurn,
   parseChatTreeDocument,
@@ -41,11 +44,29 @@ describe('validateChatContract', () => {
     expect(codes({ ...contract, actions: [{ name: 'a' }, { name: 'a' }] })).toEqual([
       'contractDuplicate',
     ]);
-    for (const reserved of ['channel', 'visited:x', 'role', 'tier', 'signedIn']) {
+    for (const reserved of ['channel', 'visited:x', 'audience']) {
       expect(
         codes({ ...contract, facts: [...contract.facts, { name: reserved, type: 'string' }] })
       ).toEqual(['contractReserved']);
     }
+  });
+
+  it("sources: unique names, card kinds among the contract's cards", () => {
+    const codes = (c: ChatHostContract) => validateChatContract(c).map((i) => i.code);
+    const cards = [{ name: 'product' }, { name: 'brand' }];
+    expect(
+      codes({ ...contract, cards, sources: [{ name: 'products', card: 'product', groupCard: 'brand' }] })
+    ).toEqual([]);
+    expect(
+      codes({
+        ...contract,
+        cards,
+        sources: [
+          { name: 'products', card: 'product' },
+          { name: 'products', card: 'item', groupCard: 'shop' },
+        ],
+      })
+    ).toEqual(['contractDuplicate', 'contractSourceCard', 'contractSourceCard']);
   });
 
   it('lists the actions flagged as a hand-off', () => {
@@ -58,7 +79,6 @@ describe('mount check', () => {
   const release = contract;
   const full = {
     facts: ['proStatus', 'cartCount', 'page'],
-    params: ['minimum'],
     actions: ['openCart', 'contactSupport'],
     lookups: ['orders'],
     cards: ['order'],
@@ -79,25 +99,64 @@ describe('mount check', () => {
     expect(missing).toEqual(['facts: cartCount', 'lookups: orders', 'cards: order']);
     expect(() => assertChatHost(release, { ...full, actions: [] })).toThrow(/actions: openCart, actions: contactSupport/);
   });
+
+  it('live values are never checked: an unset one does not hide the bot', () => {
+    expect(contract.params).toEqual([{ name: 'minimum' }]);
+    expect(findChatHostMismatches(release, full)).toEqual([]);
+  });
+});
+
+describe('live values', () => {
+  it('an unset value (absent, undefined, null) renders empty, a set one as given', () => {
+    const live = { ...contract, params: [{ name: 'minimum' }, { name: 'carriers' }, { name: 'countries' }] };
+    expect(
+      chatLiveParams(live, { minimum: null, carriers: ['DHL', 'UPS'], countries: undefined }, 'Shop')
+    ).toEqual({
+      app: 'Shop',
+      minimum: '',
+      carriers: ['DHL', 'UPS'],
+      countries: '',
+    });
+    expect(chatLiveParams(live, undefined, 'Shop')).toEqual({
+      app: 'Shop',
+      minimum: '',
+      carriers: '',
+      countries: '',
+    });
+  });
+
+  it('keeps a host value the contract does not declare', () => {
+    expect(chatLiveParams(contract, { minimum: 0, extra: 'x' }, 'Shop')).toEqual({
+      app: 'Shop',
+      minimum: 0,
+      extra: 'x',
+    });
+  });
+
+  it('the app name is the bot\'s own live value: a contract may not declare it', () => {
+    expect(
+      validateChatContract({ ...contract, params: [{ name: 'app' }] }).map((i) => [i.code, i.params.name])
+    ).toEqual([['contractReserved', 'app']]);
+  });
 });
 
 describe('undeclared facts', () => {
-  it('flags facts the contract does not declare; channel, visited:, role, tier and signedIn are the bot own', () => {
+  it('flags facts the contract does not declare; channel, visited: and audience are the bot own', () => {
     const tree: ChatTree = {
       version: 1,
-      roots: [
-        { when: { fact: 'isPro', op: 'truthy' }, node: 'menu' },
+      welcome: { public: 'menu' },
+      intents: [
         {
+          id: 'help',
+          intent: { key: 'help' },
           when: {
             all: [
-              { fact: 'role', op: 'eq', value: 'user' },
-              { fact: 'tier', op: 'eq', value: 'pro' },
-              { fact: 'signedIn', op: 'truthy' },
+              { fact: 'isPro', op: 'truthy' },
+              { fact: 'audience', op: 'in', value: ['pro', 'staff'] },
             ],
           },
-          node: 'menu',
+          next: 'menu',
         },
-        { node: 'menu' },
       ],
       nodes: {
         menu: {
@@ -112,15 +171,37 @@ describe('undeclared facts', () => {
     };
     const issues = validateTreeIssues(tree, contract).filter((i) => i.code === 'undeclaredFact');
     expect(issues.map((i) => [i.nodeId ?? 'tree', i.params.fact])).toEqual([
-      ['tree', 'isPro'],
       ['menu', 'orders'],
+      ['tree', 'isPro'],
     ]);
     expect(validateTreeIssues(tree, { actions: [] })).toEqual([]);
   });
 });
 
 describe('stored rows', () => {
-  const tree = { version: 1, roots: [{ node: 'a' }], nodes: { a: { kind: 'message', text: { key: 'a' } } } };
+  const tree = { version: 1, welcome: { public: 'a' }, nodes: { a: { kind: 'message', text: { key: 'a' } } } };
+
+  it('a conversation summary: its opening line, times and audience; a malformed row throws', () => {
+    const row = {
+      conversationId: 'c1',
+      startedAt: '2026-12-07T10:00:00.000Z',
+      lastAt: '2026-12-07T10:05:00.000Z',
+      audience: 'customer',
+      opening: [{ type: 'text', text: { key: 'mail' } }],
+    };
+    // Read verbatim: an opening stored without its rendered text (before 2026-12-08) is no longer available.
+    expect(parseChatConversationSummary(row)).toEqual({ ...row, opening: { type: 'text', text: CHAT_HISTORY_UNAVAILABLE } });
+    expect(
+      parseChatConversationSummary({ ...row, opening: [{ type: 'text', text: { key: 'mail', rendered: 'By e-mail' } }] }).opening
+    ).toEqual({ type: 'text', text: { key: 'mail', rendered: 'By e-mail' } });
+    expect(
+      parseChatConversationSummary({ ...row, audience: null, opening: [{ type: 'userText', value: 'dry skin' }] })
+    ).toMatchObject({ audience: null, opening: { type: 'userText', value: 'dry skin' } });
+    expect(parseChatConversationSummary({ ...row, opening: null }).opening).toBeNull();
+    expect(() => parseChatConversationSummary({ ...row, lastAt: 'x' })).toThrow('lastAt must be a timestamp');
+    expect(() => parseChatConversationSummary({ ...row, audience: 'vip' })).toThrow('audience must be one of');
+    expect(() => parseChatConversationSummary({ ...row, opening: {} })).toThrow('opening must be an array');
+  });
 
   it('parses a document, a release row and a turn row', () => {
     expect(
@@ -139,8 +220,7 @@ describe('stored rows', () => {
         status: 'available',
         tenantId: 'shop',
         version: '3',
-        role: 'guest',
-        tier: 'free',
+        audience: 'public',
         language: 'en',
         namespace: 'chatbot',
         tree,
@@ -148,7 +228,7 @@ describe('stored rows', () => {
         contract,
         config: null,
       })
-    ).toMatchObject({ version: 3, role: 'guest', tier: 'free', contract });
+    ).toMatchObject({ version: 3, audience: 'public', contract });
     expect(
       parseChatStoredTurn({
         conversationId: 'c1',
@@ -161,12 +241,11 @@ describe('stored rows', () => {
         nodeId: 'a',
         level: 'L0',
         input: { choiceId: 'x' },
-        outputs: null,
+        outputs: [{ type: 'text', text: { key: 'x', rendered: 'Yes please' } }, { type: 'text', text: { key: 'old' } }],
         cost: null,
         page: '/',
         language: 'en',
-        role: 'guest',
-        tier: 'free',
+        audience: 'customer',
         entry: 'teaser',
         device: 'phone',
         ended: true,
@@ -177,8 +256,9 @@ describe('stored rows', () => {
       userId: null,
       page: '/',
       input: { choiceId: 'x' },
-      role: 'guest',
-      tier: 'free',
+      // Read verbatim (the tree may have changed since).
+      outputs: [{ type: 'text', text: { key: 'x', rendered: 'Yes please' } }, { type: 'text', text: CHAT_HISTORY_UNAVAILABLE }],
+      audience: 'customer',
       entry: 'teaser',
       device: 'phone',
       ended: true,
@@ -225,11 +305,14 @@ describe('stored rows', () => {
   it('a malformed row throws (never skipped)', () => {
     expect(() => parseChatTreeDocument({ tenantId: 'shop' })).toThrow(/malformed/);
     expect(() =>
-      parseChatRelease({ tenantId: 'shop', version: 0, role: 'guest', tier: 'free', language: 'en', namespace: 'n', tree, messages: {}, contract: {} })
+      parseChatRelease({ tenantId: 'shop', version: 0, audience: 'public', language: 'en', namespace: 'n', tree, messages: {}, contract: {} })
     ).toThrow(/version/);
     expect(() =>
-      parseChatRelease({ tenantId: 'shop', version: 1, tier: 'free', language: 'en', namespace: 'n', tree, messages: {}, contract })
-    ).toThrow(/role/);
+      parseChatRelease({ tenantId: 'shop', version: 1, role: 'guest', tier: 'free', language: 'en', namespace: 'n', tree, messages: {}, contract })
+    ).toThrow(/audience/);
+    expect(() =>
+      parseChatRelease({ tenantId: 'shop', version: 1, audience: 'guest', language: 'en', namespace: 'n', tree, messages: {}, contract })
+    ).toThrow(/audience must be one of public, customer, pro, staff/);
     expect(() =>
       parseChatStoredTurn({ conversationId: 'c', tenantId: 's', seq: 1, at: '2026-11-30T10:00:00.000Z', channel: 'web', actor: 'user', nodeId: 'a', level: 'L0', device: 'tv' })
     ).toThrow(/device/);
@@ -246,19 +329,19 @@ describe('createChatRouter', () => {
     candidates,
     facts: {},
     conversationId: 'c',
-    tenant: { id: 'shop', namespace: 'chatbot', tree: { version: 1 as const, roots: [], nodes: {} } },
+    tenant: { id: 'shop', namespace: 'chatbot', tree: { version: 1 as const, welcome: {}, nodes: {} } },
     signal: new AbortController().signal,
   });
 
-  it('sends the candidates translated with the latest translate; no call without candidates', async () => {
-    const call = vi.fn(async () => ({
+  it('sends the candidates translated with the latest translate; calls also without candidates', async () => {
+    const call = vi.fn(async (): Promise<ChatRouteResult> => ({
       target: 'choice:menu:orders',
       cost: { provider: 'typesafe', model: 'jev', inputTokens: 10, outputTokens: 0, usd: 0 },
     }));
     let prefix = 'fr';
     const router = createChatRouter(call, () => (text) => `${prefix}:${text.key}`);
-    expect(await router(input([]))).toEqual({ target: null });
-    expect(call).not.toHaveBeenCalled();
+    await router(input([]));
+    expect(call).toHaveBeenLastCalledWith({ text: 'where is my order', candidates: [] });
     prefix = 'en';
     const result = await router(input([candidate('choice:menu:orders', 'menu.orders')]));
     expect(result.target).toBe('choice:menu:orders');

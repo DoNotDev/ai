@@ -7,7 +7,7 @@
  * (pattern: `configureProviders` in `src/config/providers.ts`): `registerChatbotHost(useAppChatHost)`.
  * The bot calls the registered hook on every render (so the hook order never changes: register
  * before rendering, never later). No host registered: the bot runs on the session facts only
- * (role, tier, signed in), and a published contract that names app parts fails loud (logged, bot
+ * (`audience`), and a published contract that names app parts fails loud (logged, bot
  * not shown, page unaffected).
  *
  * @version 0.1.0
@@ -15,15 +15,22 @@
  * @author AMBROISE PARK Consulting
  */
 
-import type { ChatFacts, ChatText } from '@donotdev/core';
+import type { ChatFacts, ChatText, ChatTextParam } from '@donotdev/core';
 
-import type { ChatTextParams } from './react/helpers';
 import type {
   ChatAvatar,
   ChatBotWidgetOptions,
   ChatCardRenderer,
 } from './react/types';
 import type { ChatActionHandler, ChatResolver } from './types';
+
+/**
+ * Live text values as a host gives them, by placeholder name: an unset one may be absent,
+ * `undefined` or `null` (it renders empty).
+ */
+export type ChatHostParams = Readonly<
+  Record<string, ChatTextParam | null | undefined>
+>;
 
 /**
  * What the registered host hook returns on every render: the implementation of the contract
@@ -37,8 +44,12 @@ export interface ChatbotHost {
   ready: boolean;
   /** App facts the contract declares, current values (synced on every render). */
   facts?: ChatFacts;
-  /** Live text values the contract declares (`{{name}}`), read on every render. */
-  params?: ChatTextParams;
+  /**
+   * Live text values the contract declares (`{{name}}`), read on every render. Pass them as they
+   * are: an unset one (absent, `undefined` or `null`) renders empty, and the tree hides its line
+   * through the matching fact.
+   */
+  params?: ChatHostParams;
   /**
    * Action handlers by contract action name. Read once, when the conversation engine is created:
    * read changing values through refs.
@@ -48,7 +59,7 @@ export interface ChatbotHost {
   lookups?: Readonly<Record<string, ChatResolver>>;
   /** Card renderers by contract card kind, read on every render. */
   cards?: Readonly<Record<string, ChatCardRenderer>>;
-  /** How the framework widget looks and behaves (title, avatar, teaser, persistence…). */
+  /** How the framework widget looks and behaves (title, teaser, dictation, transcript…). */
   widget?: ChatBotWidgetOptions;
 }
 
@@ -110,7 +121,8 @@ export function hasChatbotHost(): boolean {
  */
 export interface ChatbotLauncherOptions {
   /**
-   * Avatar of the launcher and, small, of the panel header (`placement`). Rendered in the server
+   * Avatar of the launcher (also drawn, large, on the panel's welcome screen) and, small, of the
+   * panel header (`placement`). Rendered in the server
    * HTML: a pure component of static data, with the idle motion in CSS. Default: the framework's
    * bot icon.
    */

@@ -34,11 +34,7 @@ import {
   ToggleGroup,
 } from '@donotdev/components';
 import type { TableColumn } from '@donotdev/components';
-import {
-  formatDate,
-  useQuery,
-  useTranslation,
-} from '@donotdev/core';
+import { formatDate, useTranslation } from '@donotdev/core';
 import type { ChatStoredTurn } from '@donotdev/core';
 
 import { summarizeChatConversations } from '../summarizeConversations';
@@ -55,7 +51,6 @@ import type {
   ChatTurnsSummaryOptions,
 } from '../summarizeTurns';
 import { chatHandoffActions } from '../contract';
-import { loadPublishedChatDocument } from '../storage';
 import { ChatbotNotConfigured } from './ChatbotNotConfigured';
 import {
   shortConversationId,
@@ -78,6 +73,8 @@ interface StepRow extends Record<string, unknown> {
   version: number | null;
   node: string;
   count: number;
+  up: number;
+  down: number;
 }
 interface UnmatchedRow extends Record<string, unknown> {
   id: string;
@@ -94,10 +91,9 @@ interface BreakdownRow extends Record<string, unknown> {
   action: number;
   abandoned: number;
 }
-interface CommentRow extends Record<string, unknown> {
+interface DownRow extends Record<string, unknown> {
   id: string;
-  comment: string;
-  score: string;
+  down: number;
   at: string;
   conversation: string;
   conversationId: string;
@@ -108,8 +104,8 @@ export interface ChatStatsProps {
   /** Period read, in days. */
   days: ChatAdminPeriodDays;
   /**
-   * Summary options. Default: the fallback node of the latest published tree (unanswered typed
-   * questions) and the contract's actions flagged `handoff` (`appConfig.ai.chatbot.contract`).
+   * Summary options. Default: the contract's actions flagged `handoff`
+   * (`appConfig.ai.chatbot.contract`).
    */
   summary?: ChatTurnsSummaryOptions;
   /**
@@ -195,6 +191,8 @@ function Figures({
     version: n.version,
     node: n.nodeId,
     count: n.count,
+    up: n.up,
+    down: n.down,
   }));
   const versionLabel = (version: number | null) =>
     version === null ? k('codeTree') : k('version', { version });
@@ -218,21 +216,18 @@ function Figures({
       label:
         row.key === null
           ? t('chatbotAdmin.none')
-          : dimension === 'device' || dimension === 'entry'
+          : dimension === 'audience' || dimension === 'device' || dimension === 'entry'
             ? t(`chatbotEntities.options.${dimension}.${row.key}`)
             : row.key,
     }));
-  // The point of the end rating: what went wrong (poor ratings), not the score.
-  const commentRows: CommentRow[] = conv.csat.comments
-    .filter((c) => c.poor)
-    .map((c) => ({
-      id: c.conversationId,
-      comment: c.comment,
-      score: t(`chatbot.csat.scores.${c.score}`),
-      at: c.at,
-      conversation: shortConversationId(c.conversationId),
-      conversationId: c.conversationId,
-    }));
+  // Conversations with a 👎: the visitor's next message usually says what was wrong.
+  const downRows: DownRow[] = conv.ratings.downConversations.map((c) => ({
+    id: c.conversationId,
+    down: c.down,
+    at: c.at,
+    conversation: shortConversationId(c.conversationId),
+    conversationId: c.conversationId,
+  }));
 
   const countColumns = (labelTitle: string): TableColumn<CountRow>[] => [
     { key: 'label', title: labelTitle, render: (_, row) => row.label },
@@ -256,6 +251,13 @@ function Figures({
       align: 'end',
       render: (_, row) => String(row.count),
     },
+    { key: 'up', title: k('columns.up'), align: 'end', render: (_, row) => String(row.up) },
+    {
+      key: 'down',
+      title: k('columns.down'),
+      align: 'end',
+      render: (_, row) => String(row.down),
+    },
   ];
   const breakdownColumns = (title: string): TableColumn<BreakdownRow>[] => [
     { key: 'label', title, render: (_, row) => row.label },
@@ -268,11 +270,10 @@ function Figures({
       })
     ),
   ];
-  const commentColumns: TableColumn<CommentRow>[] = [
-    { key: 'comment', title: k('columns.comment'), dataIndex: 'comment', lines: 2 },
-    { key: 'score', title: k('columns.score'), dataIndex: 'score' },
+  const downColumns: TableColumn<DownRow>[] = [
     { key: 'at', title: k('columns.date'), dataIndex: 'at', render: (value) => when(String(value)) },
     { key: 'conversation', title: k('columns.conversation'), dataIndex: 'conversation' },
+    { key: 'down', title: k('columns.down'), align: 'end', render: (_, row) => String(row.down) },
   ];
   const unmatchedColumns: TableColumn<UnmatchedRow>[] = [
     { key: 'text', title: k('columns.text'), dataIndex: 'text', lines: 2 },
@@ -295,7 +296,7 @@ function Figures({
     ),
   });
   const openConversation = onOpenConversation
-    ? (row: CommentRow) => onOpenConversation(row.conversationId)
+    ? (row: DownRow) => onOpenConversation(row.conversationId)
     : undefined;
 
   return (
@@ -319,35 +320,28 @@ function Figures({
         />
         <Kpi label={k('kpi.modelCalls')} value={String(summary.modelCalls)} />
         <Kpi
-          label={k('kpi.csat')}
-          value={
-            conv.csat.average === null
-              ? t('chatbotAdmin.none')
-              : k('kpi.csatValue', {
-                  average: conv.csat.average.toFixed(1),
-                  count: conv.csat.count,
-                })
-          }
+          label={k('kpi.ratings')}
+          value={k('kpi.ratingsValue', { up: conv.ratings.up, down: conv.ratings.down })}
         />
       </Grid>
       <Accordion
         type="multiple"
-        defaultValue={['comments', 'unmatched']}
+        defaultValue={['downs', 'unmatched']}
         items={[
           group(
-            'comments',
-            k('comments.title'),
+            'downs',
+            k('downs.title'),
             <DataTable
-              data={commentRows}
-              columns={commentColumns}
+              data={downRows}
+              columns={downColumns}
               getRowId={(row) => row.id}
               searchable={false}
               onRowClick={openConversation}
               onRowOpen={openConversation}
               openLabel={openConversation ? t('chatbotAdmin.conversations.open') : undefined}
-              emptyState={k('comments.empty')}
+              emptyState={k('downs.empty')}
             />,
-            k('comments.hint')
+            k('downs.hint')
           ),
           group(
             'unmatched',
@@ -415,7 +409,7 @@ function Figures({
  * layer (fails loud past `CHAT_ADMIN_MAX_TURNS`); conversations are computed from them. Without
  * the config entry it says so.
  *
- * @param props - Period, summary options (default from the published tree and the contract),
+ * @param props - Period, summary options (default from the contract),
  * conversation opener
  */
 export function ChatStats(props: ChatStatsProps) {
@@ -438,24 +432,14 @@ function ChatStatsBody({
   onOpenConversation,
 }: ChatStatsProps & { bot: string; handoffActions: string[] }) {
   const { t } = useTranslation('ai');
-  const published = useQuery({
-    queryKey: ['ai', 'chatbot', 'published', bot],
-    queryFn: () => loadPublishedChatDocument(bot),
-    enabled: given === undefined,
-    ssr: false,
-  });
-  const fallbackNodeId = published.data?.tree.freeText?.fallback;
-  const options: ChatTurnsSummaryOptions = given ?? {
-    handoffActions,
-    ...(fallbackNodeId === undefined ? {} : { fallbackNodeId }),
-  };
+  const options: ChatTurnsSummaryOptions = given ?? { handoffActions };
   const turns = useChatTurns(bot, days);
   const conversations = useChatConversations(bot, days);
   const summary = turns.data ? summarizeChatTurns(turns.data, options) : null;
   const conv = conversations.data
     ? summarizeChatConversations(conversations.data, options)
     : null;
-  const failure = turns.error ?? conversations.error ?? published.error;
+  const failure = turns.error ?? conversations.error;
 
   return (
     <Stack gap="large">

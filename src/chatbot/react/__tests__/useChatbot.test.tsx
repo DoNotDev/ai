@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 // packages/features/ai/src/chatbot/react/__tests__/useChatbot.test.tsx
 // The SSOT hook off and before the runtime mounts (degraded / initializing, actions reject), the
-// host registry (no host: the built-in one), and the visitor's role and tier read from
-// @donotdev/auth (the release query asks for them).
+// host registry (no host: the built-in one), and the visitor's rule check and id read from
+// @donotdev/auth (the release query asks for the audiences it reaches).
 
 import { act, render, renderHook } from '@testing-library/react';
 import type { ReactNode } from 'react';
@@ -23,8 +23,12 @@ vi.mock('@donotdev/auth', () => ({
     ({
       status: 'ready',
       isAuthenticated: true,
-      userRole: 'user',
-      userTier: 'pro',
+      user: { id: 'u1', email: 'pro@example.com' },
+      // The page-access check: signed in, on the pro tier.
+      can: {
+        navigate: (rule: { required: boolean; tier?: string }) =>
+          rule.tier === undefined || rule.tier === 'pro',
+      },
     })[key],
 }));
 vi.mock('@donotdev/crud', () => ({
@@ -103,22 +107,34 @@ describe('host registration', () => {
 });
 
 describe('visitor from @donotdev/auth', () => {
-  it('role, tier and signed-in state from the session; the release query asks for them', async () => {
-    expect(renderHook(() => useChatbotVisitor()).result.current).toEqual({
-      role: 'user',
-      tier: 'pro',
-      signedIn: true,
-      ready: true,
-    });
+  it('rule check, id and readiness from the session; the release query asks for the audiences it reaches', async () => {
+    const visitor = renderHook(() => useChatbotVisitor()).result.current;
+    expect(visitor).toMatchObject({ userId: 'u1', ready: true });
+    expect(visitor.passes({ required: true })).toBe(true);
+    expect(visitor.passes({ required: true, tier: 'pro' })).toBe(true);
+    expect(visitor.passes({ required: true, tier: 'enterprise' })).toBe(false);
     registerChatbotHost(() => ({ ready: true }));
-    const view = render(<ChatBot />, { wrapper: wrapper(config({ chatbot: { bot: 'shop' } })) });
+    const view = render(<ChatBot />, { wrapper: wrapper(
+      config({
+        chatbot: {
+          bot: 'shop',
+          contract: {
+            facts: [],
+            params: [],
+            actions: [],
+            lookups: [],
+            cards: [],
+            audiences: { customer: { required: true }, pro: { tier: 'pro' } },
+          },
+        },
+      })
+    ) });
     await act(async () => {
       await new Promise((r) => setTimeout(r, 20));
     });
     expect(mem.queries[0]).toMatchObject({
       where: expect.arrayContaining([
-        { field: 'role', operator: '==', value: 'user' },
-        { field: 'tier', operator: '==', value: 'pro' },
+        { field: 'audience', operator: 'in', value: ['public', 'customer', 'pro'] },
       ]),
     });
     view.unmount();

@@ -2,9 +2,10 @@
 
 /**
  * @fileoverview Chat widget helpers
- * @description Pure helpers of the chat widget: form validity, answers, which message holds
- * the live menu or form, whether a rating follow-up waits, live-announcement source,
- * facts comparison, link splitting, plain-text transcript and its file name, tenant text translation, the typing pace of bot messages, and the WhatsApp-like transcript layout (sender groups,
+ * @description Pure helpers of the chat widget: which message holds the live menu, the reply
+ * each answered menu shows picked, the welcome layout's
+ * condition, the menus' roving tab stop and arrow keys, live-announcement source,
+ * facts comparison, link splitting, plain-text transcript and its file name, the typing pace of bot messages, and the WhatsApp-like transcript layout (sender groups,
  * day pills, ticks, reply buttons or list). No React, no DOM.
  *
  * @version 0.1.0
@@ -14,8 +15,6 @@
 
 import { BREAKPOINT_THRESHOLDS, CHAT_REPLY_BUTTONS_MAX } from '@donotdev/core';
 import type {
-  ChatAnswers,
-  ChatAskField,
   ChatFacts,
   ChatOutput,
   ChatText,
@@ -38,68 +37,15 @@ export const TOUCH_QUERY = '(pointer: coarse)';
 export type ChatTextParams = Readonly<Record<string, ChatTextParam>>;
 
 /**
- * Translates a tenant text: the one path every tenant text of the widget goes through
- * (messages, buttons, forms, teaser, header, transcript). Interpolation values are the app's
- * live `params` overlaid by the text's own `params` (the tree wins on a shared name).
- *
- * @param t - Translate function of the tenant namespace
- * @param text - Text
- * @param params - Live values (the widget's `params` prop)
- * @returns Translated text
- */
-export function translateChatText(
-  t: (key: string, options?: Record<string, unknown>) => string,
-  text: ChatText,
-  params?: ChatTextParams
-): string {
-  return t(text.key, { ...params, ...text.params });
-}
-
-/** Field values while a form is being filled: single/text → string, multi → array. */
-export type ChatFormValues = Readonly<Record<string, string | readonly string[]>>;
-
-/** True when a field value counts as filled (non-blank string, non-empty array). */
-function isFilled(value: string | readonly string[] | undefined): boolean {
-  if (value === undefined) return false;
-  return typeof value === 'string' ? value.trim() !== '' : value.length > 0;
-}
-
-/** True when every required field of a form has a value. */
-export function isFormComplete(
-  fields: readonly ChatAskField[],
-  values: ChatFormValues
-): boolean {
-  return fields.every((field) => !field.required || isFilled(values[field.id]));
-}
-
-/** Builds the `engine.submit()` answers: filled fields only, text trimmed. */
-export function buildAnswers(
-  fields: readonly ChatAskField[],
-  values: ChatFormValues
-): ChatAnswers {
-  const answers: Record<string, string | readonly string[]> = {};
-  for (const field of fields) {
-    const value = values[field.id];
-    if (!isFilled(value)) continue;
-    answers[field.id] = typeof value === 'string' ? value.trim() : value!;
-  }
-  return answers;
-}
-
-/**
- * Id of the message whose menu or form is live: the last bot message of the current node (a
- * rating follow-up the engine posted is not one), only while the engine waits for input. Older
- * menus and forms render disabled.
+ * Id of the message whose menu is live: the last bot message of the current node, only while the
+ * engine waits for input. Menus stay tappable (D5: an answered one folds to its pick, « Change
+ * answer » opens it again).
  */
 export function getActiveMessageId(state: ChatEngineState): string | null {
   if (state.status !== 'waiting' || state.currentNodeId === null) return null;
   for (let i = state.messages.length - 1; i >= 0; i--) {
     const message = state.messages[i]!;
-    if (
-      message.actor === 'bot' &&
-      message.followUp === undefined &&
-      message.nodeId === state.currentNodeId
-    ) {
+    if (message.actor === 'bot' && message.nodeId === state.currentNodeId) {
       return message.id;
     }
   }
@@ -107,35 +53,56 @@ export function getActiveMessageId(state: ChatEngineState): string | null {
 }
 
 /**
- * True when a rating follow-up the engine posted still waits for the visitor: the end rating
- * until scored, the comment question while the comment is asked. A thanks never waits.
+ * The reply each answered menu shows picked (W4, owner 2026-12-05): menu message id → the latest
+ * picked choice id. A pick (a visitor message with `choiceId`, on the message's node) marks the
+ * menu message it was pressed on (`menuMessageId`: a menu node shown twice keeps each pick on its
+ * own copy), else (older transcripts, stored turns) the latest message before it of that node
+ * whose replies showed that reply; a later pick on the same menu replaces the earlier one
+ * (« Change answer »: one answer per menu, never two contradicting ticks). Computed from the
+ * transcript alone, so a restored conversation keeps its marks.
+ *
+ * @param messages - Transcript
+ * @returns Latest picked choice id by menu message id
  */
-export function isFollowUpLive(message: ChatMessage, state: ChatEngineState): boolean {
-  const followUp = message.followUp;
-  if (!followUp) return false;
-  switch (followUp.kind) {
-    case 'csat':
-      return state.csat === null;
-    case 'csatComment':
-      return state.csatStage === 'comment';
-    case 'thanks':
-      return false;
-  }
+export function getChoicePicks(messages: readonly ChatMessage[]): ReadonlyMap<string, string> {
+  const picks = new Map<string, string>();
+  messages.forEach((pick, index) => {
+    if (pick.actor !== 'user' || pick.choiceId === undefined) return;
+    for (let i = index - 1; i >= 0; i -= 1) {
+      const message = messages[i]!;
+      if (message.actor !== 'bot' || message.nodeId !== pick.nodeId) continue;
+      if (pick.menuMessageId !== undefined && message.id !== pick.menuMessageId) continue;
+      const showed = message.outputs.some(
+        (output) =>
+          output.type === 'choices' &&
+          output.choices.some((choice) => choice.id === pick.choiceId)
+      );
+      if (!showed) continue;
+      picks.set(message.id, pick.choiceId);
+      return;
+    }
+  });
+  return picks;
 }
 
 /**
- * Id of the newest message that waits for the visitor: the live menu or form message, or a rating
- * follow-up still unanswered, whichever comes last in the transcript. Only its replies are
- * tappable (WhatsApp: the latest question is the active one); the replies of an older waiting
- * message render disabled until the newer question is answered.
+ * Whether the window shows its welcome layout (W7, owner 2026-12-05): the visitor has not acted
+ * yet in this conversation (no visitor message: no pick, no typed text), and every bot message so
+ * far is text and replies only (cards, an action, a
+ * lookup or an error need the transcript). An empty transcript (the first
+ * message is still being typed) counts: the welcome shows the typing dots.
+ *
+ * @param messages - Transcript as the visitor sees it
+ * @returns True while the welcome layout replaces the transcript
  */
-export function getLatestLiveMessageId(state: ChatEngineState): string | null {
-  const activeId = getActiveMessageId(state);
-  for (let i = state.messages.length - 1; i >= 0; i--) {
-    const message = state.messages[i]!;
-    if (message.id === activeId || isFollowUpLive(message, state)) return message.id;
-  }
-  return null;
+export function isWelcomeState(messages: readonly ChatMessage[]): boolean {
+  return messages.every(
+    (message) =>
+      message.actor === 'bot' &&
+      message.outputs.every(
+        (output) => output.type === 'text' || output.type === 'choices'
+      )
+  );
 }
 
 /**
@@ -162,12 +129,16 @@ export function transcriptFileName(
   return slug === '' ? `${day}.txt` : `${slug}-${day}.txt`;
 }
 
-/** True when a message shows something in the transcript (an action alone shows nothing). */
+/**
+ * True when a message shows something in the transcript: an action alone shows nothing, nor does
+ * a menu pick (`choiceId`: it shows as a mark on the menu's reply, no visitor bubble).
+ */
 export function isShownMessage(message: ChatMessage): boolean {
+  if (message.choiceId !== undefined) return false;
   return message.outputs.some((output) => output.type !== 'action');
 }
 
-/** Local calendar day of an ISO instant (`2026-11-30`): the transcript's day pills. */
+/** Local calendar day of an ISO instant (`2026-11-30`): transcript file names, History's rows. */
 export function chatDayKey(iso: string): string {
   const date = new Date(iso);
   const month = String(date.getMonth() + 1).padStart(2, '0');
@@ -177,18 +148,16 @@ export function chatDayKey(iso: string): string {
 
 /** Where a shown message sits in the WhatsApp-like transcript. */
 export interface ChatMessageLayout {
-  /** First message of a new day: a day pill goes above it. */
-  newDay: boolean;
   /**
-   * First message of a run of one sender (after the other sender or a new day): a normal gap
-   * above it and the bubble tail on its first bubble. Else a small gap and no tail.
+   * First message of a run of one sender (after the other sender): a normal gap above it and the
+   * bubble tail on its first bubble. Else a small gap and no tail.
    */
   groupStart: boolean;
 }
 
 /**
- * Layout of each message (same order; `null` for a message that shows nothing): day pills and
- * sender groups. Consecutive shown messages of one sender on the same day are one group.
+ * Layout of each message (same order; `null` for a message that shows nothing): sender groups.
+ * Consecutive shown messages of one sender are one group (no day pills, owner 2026-12-07).
  *
  * @param messages - Transcript
  * @returns One layout per message
@@ -199,11 +168,9 @@ export function getMessageLayouts(
   let previous: ChatMessage | null = null;
   return messages.map((message) => {
     if (!isShownMessage(message)) return null;
-    const newDay =
-      previous === null || chatDayKey(previous.at) !== chatDayKey(message.at);
-    const groupStart = newDay || previous?.actor !== message.actor;
+    const groupStart = previous?.actor !== message.actor;
     previous = message;
-    return { newDay, groupStart };
+    return { groupStart };
   });
 }
 
@@ -390,15 +357,6 @@ export function sameFacts(a: ChatFacts, b: ChatFacts): boolean {
   return keysA.every((key) => Object.hasOwn(b, key) && a[key] === b[key]);
 }
 
-/** True when a fact listed in `keys` differs between `prev` and `next` (missing = `null`). */
-export function changedFacts(
-  keys: readonly string[],
-  prev: ChatFacts,
-  next: ChatFacts
-): boolean {
-  return keys.some((key) => (prev[key] ?? null) !== (next[key] ?? null));
-}
-
 /** A piece of bot text: plain, or a link to render as an anchor. */
 export type ChatTextPart =
   | { kind: 'text'; value: string }
@@ -444,17 +402,14 @@ export interface ChatTranscriptLabels {
 
 /**
  * Plain-text transcript of a conversation: one `[time] Speaker: text` line per text, the
- * visitor's picks and typed messages, form answers with their option labels, a count line per
- * result list. Live menus, actions and pending lines are left out.
+ * visitor's picks and typed messages, a count line per result list. Live menus, actions and
+ * pending lines are left out.
  */
 export function buildTranscript(
   messages: readonly ChatMessage[],
-  answers: Readonly<Record<string, ChatAnswers>>,
   labels: ChatTranscriptLabels
 ): string {
   const lines: string[] = [];
-  /** Fields of each ask node, from the form it showed. */
-  const forms = new Map<string, readonly ChatAskField[]>();
   for (const message of messages) {
     const speaker = message.actor === 'user' ? labels.youName : labels.botName;
     const line = (text: string) =>
@@ -471,33 +426,10 @@ export function buildTranscript(
         case 'cards':
           line(labels.results(output.items.length));
           break;
-        case 'form':
-          forms.set(output.nodeId, output.fields);
-          break;
         case 'choices':
         case 'action':
         case 'pending':
           break;
-      }
-    }
-    const submitted = message.actor === 'user' ? answers[message.nodeId] : undefined;
-    const fields = forms.get(message.nodeId);
-    if (message.outputs.length === 0 && submitted && fields) {
-      for (const field of fields) {
-        const value = submitted[field.id];
-        if (value === undefined) continue;
-        const shown =
-          field.kind === 'single' || field.kind === 'multi'
-            ? (typeof value === 'string' ? [value] : value)
-                .map((v) => {
-                  const option = field.options.find((o) => o.value === v);
-                  return option ? labels.tt(option.label) : v;
-                })
-                .join(', ')
-            : typeof value === 'string'
-              ? value
-              : value.join(', ');
-        line(`${labels.tt(field.label)}: ${shown}`);
       }
     }
   }

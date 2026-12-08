@@ -24,7 +24,7 @@ vi.mock('../react/ChatWindow', () => {
 
 import { registerChatbotLauncher } from '../host';
 import { ChatBotMount } from '../ChatBotMount';
-import { setChatbotLauncher } from '../useChatbot';
+import { setChatbot } from '../useChatbot';
 
 // Module factories run once per file: the tests that assert "not loaded yet" come first, then the
 // one that triggers the first load (a prefetch); later tests only check what mounts.
@@ -43,7 +43,7 @@ beforeEach(() => {
     label: { key: 'shop:chat.launcher' },
     avatar: ({ placement }) => <svg data-avatar={placement} className="idle-motion" />,
   });
-  setChatbotLauncher({ busy: false, teaser: null, entry: null, panelMounted: false });
+  setChatbot({ busy: false, teaser: null, entry: null, panelMounted: false });
 });
 
 afterEach(() => {
@@ -122,7 +122,7 @@ describe('ChatBotMount: the bot loads on intent', () => {
     await settle();
     expect(view.queryByTestId('bot-runtime')).not.toBeNull();
     // The real panel announces itself: the placeholder leaves.
-    act(() => setChatbotLauncher({ panelMounted: true }));
+    act(() => setChatbot({ panelMounted: true }));
     expect(document.querySelector('.dndev-chatbot-panel')).toBeNull();
   });
 
@@ -151,11 +151,11 @@ describe('ChatBotMount: the bot loads on intent', () => {
   it('the running bot hands busy and a teaser to the launcher', async () => {
     const onOpen = vi.fn();
     render(withBot(<ChatBotMount />));
-    act(() => setChatbotLauncher({ busy: true }));
+    act(() => setChatbot({ busy: true }));
     const button = document.querySelector<HTMLButtonElement>(LAUNCHER);
     expect(button?.disabled).toBe(true);
     expect(button?.getAttribute('aria-busy')).toBe('true');
-    act(() => setChatbotLauncher({ busy: false, teaser: { text: 'Need help?', onOpen, onDismiss: () => {} } }));
+    act(() => setChatbot({ busy: false, teaser: { text: 'Need help?', onOpen, onDismiss: () => {} } }));
     fireEvent.click(document.body.querySelector('button[aria-controls]:not([data-chatbot-launcher])') as Element);
     expect(onOpen).toHaveBeenCalledTimes(1);
   });

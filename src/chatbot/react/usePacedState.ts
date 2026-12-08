@@ -18,7 +18,7 @@ import { useEffect, useReducer, useState } from 'react';
 
 import type { ChatText } from '@donotdev/core';
 
-import type { ChatEngineState } from '../types';
+import type { ChatEngineState, ChatMessage } from '../types';
 import { getPaceDelay, getRevealTimes, getShownCount } from './helpers';
 
 /**
@@ -26,47 +26,42 @@ import { getPaceDelay, getRevealTimes, getShownCount } from './helpers';
  * and the status reads `running` while one is. A shown message never hides again (a lookup's
  * bubble shows at once and later fills in place); a new conversation starts the count over.
  *
- * @param state - The engine state
+ * @param messages - The transcript
+ * @param status - The engine's status
+ * @param conversationId - The conversation (a new one starts the count over)
  * @param translate - Tenant text to the visitor's language (the typing time follows its length)
- * @returns The state the window renders
+ * @returns The transcript and status the window renders
  */
 export function usePacedState(
-  state: ChatEngineState,
+  messages: readonly ChatMessage[],
+  status: ChatEngineState['status'],
+  conversationId: string | null,
   translate: (text: ChatText) => string
-): ChatEngineState {
-  const [, tick] = useReducer((count: number) => count + 1, 0);
-  const [shown, setShown] = useState({
-    conversationId: state.conversationId,
-    count: 0,
-  });
+): { messages: readonly ChatMessage[]; status: ChatEngineState['status'] } {
+  const [ticks, tick] = useReducer((count: number) => count + 1, 0);
+  const [shown, setShown] = useState({ conversationId, count: 0 });
 
-  const times = getRevealTimes(state.messages, (message) =>
-    getPaceDelay(message, translate)
-  );
+  const times = getRevealTimes(messages, (message) => getPaceDelay(message, translate));
   const due = getShownCount(times, Date.now());
   const sameConversation =
-    shown.conversationId === state.conversationId &&
-    shown.count <= state.messages.length;
+    shown.conversationId === conversationId && shown.count <= messages.length;
   const count = sameConversation ? Math.max(due, shown.count) : due;
-  const nextAt = count < state.messages.length ? times[count] : undefined;
+  const nextAt = count < messages.length ? times[count] : undefined;
 
   useEffect(() => {
-    if (shown.conversationId !== state.conversationId || shown.count !== count) {
-      setShown({ conversationId: state.conversationId, count });
+    if (shown.conversationId !== conversationId || shown.count !== count) {
+      setShown({ conversationId, count });
     }
-  }, [shown, state.conversationId, count]);
+  }, [shown, conversationId, count]);
 
-  // Wake up when the next held message is due.
+  // Wake up when the next held message is due (again after each wake: a timer may fire before
+  // `Date.now()` reaches it, the message still held).
   useEffect(() => {
     if (nextAt === undefined) return;
     const timer = window.setTimeout(tick, Math.max(0, nextAt - Date.now()));
     return () => window.clearTimeout(timer);
-  }, [nextAt, count]);
+  }, [nextAt, count, ticks]);
 
-  if (count === state.messages.length) return state;
-  return {
-    ...state,
-    messages: state.messages.slice(0, count),
-    status: 'running',
-  };
+  if (count === messages.length) return { messages, status };
+  return { messages: messages.slice(0, count), status: 'running' };
 }

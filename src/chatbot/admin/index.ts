@@ -16,9 +16,10 @@
 export {
   CHAT_CONVERSATION_QUERY,
   ChatConversations,
-  describeChatTurnInput,
+  describeChatTurn,
 } from './ChatConversations';
 export type { ChatConversationsProps } from './ChatConversations';
+export { ChatKnowledge } from './ChatKnowledge';
 export { ChatPeriodPicker, ChatStats } from './ChatStats';
 export type { ChatStatsProps } from './ChatStats';
 export { ChatbotNotConfigured } from './ChatbotNotConfigured';
@@ -37,6 +38,8 @@ export {
   loadChatDraft,
   loadPublishedChatDocument,
   publishChatDocument,
+  readChatKnowledge,
   readChatTurns,
+  refreshChatKnowledge,
   saveChatDraft,
 } from '../storage';

@@ -3,14 +3,21 @@
 
 /**
  * @fileoverview useChatbot (SSOT hook) and the bot's store
- * @description The bot's state lives in one Zustand store (`createDoNotDevStore`,
- * `useChatbotStore`): the running engine, its conversation state, the runtime's state (the bot
- * status derives from both) and the instant the window was last closed (unread count). The bot
- * runtime (`ChatBot`, or a code-defined `ChatWidget`) attaches its engine (`attachChatEngine`); `useChatbot(key)` reads one key of the
- * bot's API (`ChatbotAPI`, `@donotdev/core`): everything a custom UI needs, headless. The window's
- * open state is the shell's (the overlay store's `isChatOpen`). One bot per app.
+ * @description The bot lives in one Zustand store (`createDoNotDevStore`, `useChatbotStore`),
+ * its only owner (one bot per app): its engine (created and opened once per identity by the
+ * store, never by a mount), the engine's state, the published bot's release, visitor, sign-in
+ * claim, busy state and turn queue, the runtime's state (the bot status derives from it) and the
+ * instant the window was last closed (unread count). A guest's conversation (`guest`), the turns
+ * a page could not confirm saved (`stash`) and the last turn a signed-in tab saved (`notice`) are
+ * persisted in `localStorage` (`CHATBOT_STORAGE_KEY`, versioned), shared by the browser's tabs
+ * (`syncAcrossTabs`) and read after mount only. One writer ({@link setChatbot}, and
+ * {@link setBotEntry} for the per-bot records); the runtime (creating, opening, transitions) is
+ * in the bot's chunk (`./react/botRuntime`): this module stays light.
+ * `useChatbot(key)` reads one key of the bot's API (`ChatbotAPI`, `@donotdev/core`): everything a
+ * custom UI needs, headless. The window's open state is the shell's (the overlay store's
+ * `isChatOpen`). One bot per app.
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.3.11
  * @author AMBROISE PARK Consulting
  */
@@ -25,9 +32,13 @@ import {
 } from '@donotdev/core';
 import type {
   ChatbotAPI,
+  ChatbotHistory,
   ChatEntry,
-  ChatFormOutput,
+  ChatFacts,
+  ChatRelease,
+  ChatTenant,
   ChatText,
+  ChatTurnRow,
   ChatVisibleChoice,
   FeatureStatus,
 } from '@donotdev/core';
@@ -35,7 +46,9 @@ import type {
 import { getActiveMessageId } from './react/helpers';
 import { useChatShell } from './react/shell';
 import type { ChatShell } from './react/shell';
-import type { ChatEngine, ChatEngineState } from './types';
+import type { ChatWidgetProps } from './react/types';
+import type { ChatTurnQueue } from './turnQueue';
+import type { ChatEngine, ChatEngineSnapshot, ChatEngineState } from './types';
 
 /** What the bot runtime (`ChatBot`) reports: not mounted, loading, or unable to run. */
 export type ChatbotRuntimeState = 'none' | 'loading' | 'failed';
@@ -50,22 +63,92 @@ export interface ChatLauncherTeaser {
   onDismiss: () => void;
 }
 
-/** State of the bot's store. */
+/** `localStorage` key of the bot's persisted part (`guest`, `stash`, `notice`). */
+export const CHATBOT_STORAGE_KEY = 'dndev-chatbot';
+
+/** Version of the persisted part: a copy of another version is dropped on read. */
+export const CHATBOT_STORAGE_VERSION = 1;
+
+/** A guest's conversation is cleared after this long without a turn (owner 2026-12-08), in ms. */
+export const CHAT_GUEST_IDLE_MS = 30 * 60_000;
+
+/** A guest's conversation kept in the browser (every tab of it), cleared 30 minutes after its last turn. */
+export interface ChatGuestCopy {
+  /** The engine's last settled state (`engine.snapshot()`), restored with `engine.restore`. */
+  snapshot: ChatEngineSnapshot;
+  /** ISO instant of its last turn (a restore or another tab's copy does not move it). */
+  at: string;
+}
+
+/** The last turn a tab saved for a signed-in visitor: the other tabs read the conversation again. */
+export interface ChatTurnNotice {
+  userId: string;
+  conversationId: string;
+  seq: number;
+}
+
+/** What the store runs the engine with: the widget's props (actions closing the panel) and the live translation. */
+export interface ChatbotEngineOptions extends ChatWidgetProps {
+  /** Translates a tenant text with the latest live values. */
+  translate: (text: ChatText) => string;
+}
+
+/** The release rows the published bot read for one set of levels, parsed. */
+export interface ChatbotReleaseRead {
+  /** Bot, language and levels the rows were read for (`chatReleaseKey`). */
+  key: string;
+  /** The visitor's release, or null (no published release). */
+  release: ChatRelease | null;
+  /** The release's tenant once its texts are registered, or null. */
+  tenant: ChatTenant | null;
+  /** A malformed row, or null. */
+  error: Error | null;
+}
+
+/** The tree the published bot shows, with the session and the facts it was shown for. */
+export interface ChatbotShown {
+  release: ChatRelease;
+  tenant: ChatTenant;
+  /** The signed-in visitor, null for a guest. */
+  userId: string | null;
+  facts: ChatFacts;
+}
+
+/**
+ * State of the bot's store: everything the bot does (one bot per app). Written only through
+ * {@link setChatbot}, {@link setBotEntry} and the bot's runtime (`./react/botRuntime`).
+ */
 export interface ChatbotStoreState {
   /**
    * The runtime's state: `none` while no bot runtime is mounted, `loading` while it loads,
-   * `failed` when the bot is on but cannot run (logged once). An attached engine means ready.
+   * `failed` when the bot is on but cannot run (logged once). An engine means ready.
    */
   runtime: ChatbotRuntimeState;
-  /** The attached engine, or null. */
+  /** The bot's engine (created and opened once per identity, never per mount), or null. */
   engine: ChatEngine | null;
-  /** The attached engine's state (mirrored on every change), or null. */
+  /** Identity of the engine: another replaces it (a tenant's tree; the published bot: visitor, release, reloads). */
+  engineKey: string | null;
+  /** The engine's tenant. */
+  tenant: ChatTenant | null;
+  /** The engine's state (mirrored on every change), or null. */
   conversation: ChatEngineState | null;
-  /** Translates a bot text with the latest live values (set by the runtime). */
+  /** The conversation source's `open` has not settled: the conversation must not start. */
+  opening: boolean;
+  /** The facts last applied to the engine (a change is applied once). */
+  facts: ChatFacts;
+  /** The latest options handed to the store: the engine's callbacks read them. */
+  options: ChatbotEngineOptions | null;
+  /** Stops mirroring the engine (it was replaced), or null. */
+  stopEngine: (() => void) | null;
+  /** Translates a bot text with the latest live values (stable per engine), or null. */
   translate: ((text: ChatText) => string) | null;
+  /** The visitor's past conversations (stable per engine), or null. */
+  history: ChatbotHistory | null;
+  /** The panel is open (the shell's state): the first open starts the conversation. */
+  open: boolean;
   /** ISO instant the window was last closed (null while open or before a first open). */
   closedAt: string | null;
-  /** The visitor's tree is loading (role, tier or language changed): the launcher is busy. */
+  /** Busy: the launcher disabled, the panel's typing dots, every control off. */
   busy: boolean;
   /** The teaser bubble to show above the launcher, or null. */
   teaser: ChatLauncherTeaser | null;
@@ -73,11 +156,76 @@ export interface ChatbotStoreState {
   entry: ChatEntry | null;
   /** The chat panel is on screen: the launcher's placeholder panel gives way to it. */
   panelMounted: boolean;
+  /** The published bot's turn queue (created once per page, the stash taken), null before it starts. */
+  queue: ChatTurnQueue | null;
+  /** The last release read (the current levels' once read). */
+  read: ChatbotReleaseRead | null;
+  /** The tree on screen (kept while a new visitor's loads), or null. */
+  shown: ChatbotShown | null;
+  /** The visitor the bot last saw: an id, null for a guest, undefined before the first. */
+  visitor: string | null | undefined;
+  /** The audiences and status of that visitor (their access), undefined before the first. */
+  access: string | undefined;
+  /** The current sign-in's claim of the guest conversation (the account's conversation awaits it), or null. */
+  claim: Promise<void> | null;
+  /** `appConfig.ai.chatbot.userChangeDelayMs` (0: no freeze). */
+  userChangeDelayMs: number;
+  /** True for `userChangeDelayMs` after each user change (sign-in, sign-out, an audience or status change). */
+  userChange: boolean;
+  /** Each reload opens the conversation again (a sign-out, a conflict, another tab's turn). */
+  reloads: number;
+  /** The problem last logged (one log per distinct reason), or null. */
+  reported: string | null;
+  /** Persisted: a guest's conversation, by bot id. */
+  guest: Readonly<Record<string, ChatGuestCopy>>;
+  /** Persisted: the turns a page could not confirm saved, by bot id (the next page sends them). */
+  stash: Readonly<Record<string, readonly ChatTurnRow[]>>;
+  /** Persisted: the last turn saved for a signed-in visitor, by bot id. */
+  notice: Readonly<Record<string, ChatTurnNotice>>;
 }
 
+/** The persisted part of the store. */
+type ChatbotPersisted = Pick<ChatbotStoreState, 'guest' | 'stash' | 'notice'>;
+
+/** The persist API the store factory attaches (zustand `persist`). */
+interface ChatbotPersistApi {
+  hasHydrated(): boolean;
+  rehydrate(): Promise<void>;
+  onFinishHydration(listener: (state: ChatbotStoreState) => void): () => void;
+}
+
+/** True once the persisted part was read in this page (writes wait for it: never an empty copy over the stored one). */
+const storageRead = (): boolean => chatbotPersistApi().hasHydrated();
+
 /**
- * The bot's store (one bot per app). Read it through `useChatbot`; write it only through
- * {@link attachChatEngine}, {@link setChatbotRuntime} and {@link setChatbotOpen}.
+ * `localStorage`, reached only when used (never at module load, never on the server: reads happen
+ * after mount, writes only once read).
+ */
+const chatbotStorage = {
+  getItem: (name: string): { state: Partial<ChatbotStoreState>; version?: number } | null => {
+    const raw = window.localStorage.getItem(name);
+    // why: the store's own JSON (setItem below); a foreign version is dropped by `migrate`.
+    return raw === null
+      ? null
+      : (JSON.parse(raw) as {
+          state: Partial<ChatbotStoreState>;
+          version?: number;
+        });
+  },
+  setItem: (name: string, value: { state: Partial<ChatbotStoreState>; version?: number }): void => {
+    if (!storageRead()) return;
+    window.localStorage.setItem(name, JSON.stringify(value));
+  },
+  removeItem: (name: string): void => {
+    window.localStorage.removeItem(name);
+  },
+};
+
+const EMPTY_PERSISTED: ChatbotPersisted = { guest: {}, stash: {}, notice: {} };
+
+/**
+ * The bot's store (one bot per app). Read it through `useChatbot` and selectors; write it only
+ * through this module's setters and the bot's chunk (`./react`).
  */
 export const useChatbotStore = createDoNotDevStore<ChatbotStoreState>({
   name: 'ai-chatbot',
@@ -85,15 +233,54 @@ export const useChatbotStore = createDoNotDevStore<ChatbotStoreState>({
   createStore: () => ({
     runtime: 'none',
     engine: null,
+    engineKey: null,
+    tenant: null,
     conversation: null,
+    opening: false,
+    facts: {},
+    options: null,
+    stopEngine: null,
     translate: null,
+    history: null,
+    open: false,
     closedAt: null,
     busy: false,
     teaser: null,
     entry: null,
     panelMounted: false,
+    queue: null,
+    read: null,
+    shown: null,
+    visitor: undefined,
+    access: undefined,
+    claim: null,
+    userChangeDelayMs: 0,
+    userChange: false,
+    reloads: 0,
+    reported: null,
+    ...EMPTY_PERSISTED,
   }),
+  persistOptions: {
+    name: CHATBOT_STORAGE_KEY,
+    version: CHATBOT_STORAGE_VERSION,
+    storage: chatbotStorage,
+    partialize: (state): Partial<ChatbotStoreState> => ({
+      guest: state.guest,
+      stash: state.stash,
+      notice: state.notice,
+    }),
+    // Another version's copy is dropped (a later shape change starts empty).
+    migrate: (): Partial<ChatbotStoreState> => EMPTY_PERSISTED,
+    skipHydration: true,
+    syncAcrossTabs: true,
+  },
 });
+
+/** The store's persist API (attached by the factory's `persist`). */
+export function chatbotPersistApi(): ChatbotPersistApi {
+  // why: the domain store's type omits the `persist` mutator the factory attaches with persistOptions.
+  return (useChatbotStore as unknown as { persist: ChatbotPersistApi }).persist;
+}
 
 /**
  * The bot status from the store: `ready` with an attached engine, else `error` (runtime failed),
@@ -110,74 +297,37 @@ export function chatbotStatusOf(state: ChatbotStoreState): FeatureStatus {
 }
 
 /**
- * Sets the runtime's state (`ChatBot`: `loading` on mount, `failed` on a problem, `none` on
- * unmount). An attached engine makes the bot ready whatever this says.
+ * The store's one writer: sets the given keys (the launcher sets `entry`, `panelMounted`; the
+ * panel and the runtime the rest).
  *
- * @param runtime - New state
+ * @param patch - The keys to set
  */
-export function setChatbotRuntime(runtime: ChatbotRuntimeState): void {
-  useChatbotStore.setState({ runtime });
+export function setChatbot(patch: Partial<ChatbotStoreState>): void {
+  useChatbotStore.setState(patch);
 }
 
+/** The per-bot records of the store (persisted). */
+type ChatbotBotRecords = Pick<ChatbotStoreState, 'guest' | 'stash' | 'notice'>;
+
 /**
- * What the running widget tells the launcher (`busy`, `teaser`, `panelMounted`) and what the
- * launcher tells the widget (`entry`). The launcher is mounted before the widget's code loads.
+ * Sets (a value) or removes (undefined) one bot's entry of a per-bot record; nothing when
+ * already so.
  *
- * @param launcher - The keys to set
+ * @param field - The record
+ * @param bot - The bot
+ * @param value - The entry, or undefined to remove it
  */
-export function setChatbotLauncher(
-  launcher: Partial<
-    Pick<ChatbotStoreState, 'busy' | 'teaser' | 'entry' | 'panelMounted'>
-  >
+export function setBotEntry<F extends keyof ChatbotBotRecords>(
+  field: F,
+  bot: string,
+  value: ChatbotBotRecords[F][string] | undefined
 ): void {
-  useChatbotStore.setState(launcher);
-}
-
-/**
- * Records the window opening or closing (unread messages count from the last close).
- *
- * @param open - Whether the window is open now
- */
-export function setChatbotOpen(open: boolean): void {
-  const { closedAt, conversation } = useChatbotStore.getState();
-  if (open) {
-    if (closedAt !== null) useChatbotStore.setState({ closedAt: null });
-    return;
-  }
-  // Closing before the conversation started counts nothing as unread.
-  if (conversation && conversation.status !== 'idle')
-    useChatbotStore.setState({ closedAt: new Date().toISOString() });
-}
-
-/**
- * Attaches a running engine to the store (status `ready`) and mirrors its state until detached.
- *
- * @param engine - The engine
- * @param translate - Translates a bot text with the latest live values
- * @returns Detach (engine removed: the status follows the runtime again)
- */
-export function attachChatEngine(
-  engine: ChatEngine,
-  translate: (text: ChatText) => string
-): () => void {
+  const record = useChatbotStore.getState()[field];
+  if (record[bot] === value) return;
+  const { [bot]: _previous, ...rest } = record;
   useChatbotStore.setState({
-    engine,
-    conversation: engine.getState(),
-    translate,
-  });
-  const unsubscribe = engine.subscribe(() =>
-    useChatbotStore.setState({ conversation: engine.getState() })
-  );
-  return () => {
-    unsubscribe();
-    if (useChatbotStore.getState().engine !== engine) return;
-    useChatbotStore.setState({
-      engine: null,
-      conversation: null,
-      translate: null,
-      closedAt: null,
-    });
-  };
+    [field]: value === undefined ? rest : { ...rest, [bot]: value },
+  } as Partial<ChatbotStoreState>);
 }
 
 /** The attached engine, or a rejection naming why there is none. */
@@ -207,24 +357,23 @@ const call =
 /** Engine actions: stable references, read the store when called. */
 const ENGINE_ACTIONS = {
   start: call((engine, at?: string) => engine.start(at)),
-  choose: call((engine, choiceId: string) => engine.choose(choiceId)),
-  submit: call((engine, answers: Parameters<ChatEngine['submit']>[0]) =>
-    engine.submit(answers)
+  choose: call((engine, choiceId: string, nodeId?: string, messageId?: string) =>
+    engine.choose(choiceId, nodeId, messageId)
   ),
   send: call((engine, text: string) => engine.type(text)),
-  restart: call((engine) => engine.restart()),
-  rateConversation: (...args: Parameters<ChatEngine['rateConversation']>) =>
-    requireEngine().rateConversation(...args),
-  skipCsatComment: () => requireEngine().skipCsatComment(),
-  translate: (text: ChatText) =>
-    useChatbotStore.getState().translate?.(text) ?? '',
+  // « New conversation »: the widget's `onNewConversation` first (the published bot saves its
+  // queued turns), then the restart.
+  restart: call(async (engine) => {
+    await useChatbotStore.getState().options?.onNewConversation?.();
+    await engine.restart();
+  }),
+  rate: (...args: Parameters<ChatEngine['rate']>) => requireEngine().rate(...args),
+  rateStored: (...args: Parameters<ChatEngine['rateStored']>) =>
+    requireEngine().rateStored(...args),
 } satisfies Partial<ChatbotAPI>;
 
 /** Window actions per shell (stable references). */
-const windowActions = new WeakMap<
-  ChatShell,
-  Pick<ChatbotAPI, 'open' | 'close' | 'toggle'>
->();
+const windowActions = new WeakMap<ChatShell, Pick<ChatbotAPI, 'open' | 'close' | 'toggle'>>();
 const windowActionsOf = (
   shell: ChatShell,
   isOpen: () => boolean
@@ -246,9 +395,7 @@ const lastOpen = new WeakMap<ChatShell, boolean>();
 const NO_CHOICES: readonly ChatVisibleChoice[] = [];
 
 /** The live menu's buttons, or none. */
-function liveChoices(
-  conversation: ChatEngineState | null
-): readonly ChatVisibleChoice[] {
+function liveChoices(conversation: ChatEngineState | null): readonly ChatVisibleChoice[] {
   if (!conversation || conversation.status !== 'waiting') return NO_CHOICES;
   const id = getActiveMessageId(conversation);
   const message = conversation.messages.find((m) => m.id === id);
@@ -256,22 +403,12 @@ function liveChoices(
   return output?.type === 'choices' ? output.choices : NO_CHOICES;
 }
 
-/** The live form, or null. */
-function liveForm(conversation: ChatEngineState | null): ChatFormOutput | null {
-  if (!conversation || conversation.status !== 'waiting') return null;
-  const id = getActiveMessageId(conversation);
-  const message = conversation.messages.find((m) => m.id === id);
-  const output = message?.outputs.find((o) => o.type === 'form');
-  return output?.type === 'form' ? output : null;
-}
-
 /** Bot messages after the last close. */
 function unreadOf(state: ChatbotStoreState): number {
   const { closedAt, conversation } = state;
   if (closedAt === null || !conversation) return 0;
-  return conversation.messages.filter(
-    (message) => message.actor === 'bot' && message.at > closedAt
-  ).length;
+  return conversation.messages.filter((message) => message.actor === 'bot' && message.at > closedAt)
+    .length;
 }
 
 type StateKey = Exclude<
@@ -295,20 +432,30 @@ function selectState(state: ChatbotStoreState, key: StateKey): unknown {
       return conversation?.messages ?? DEGRADED_CHATBOT_API.messages;
     case 'choices':
       return liveChoices(conversation);
-    case 'form':
-      return liveForm(conversation);
     case 'canType':
       return conversation?.canType ?? false;
     case 'typingLimitReached':
       return conversation?.typingLimitReached ?? false;
-    case 'atEnd':
-      return conversation?.atEnd ?? false;
-    case 'csat':
-      return conversation?.csat ?? null;
-    case 'csatComment':
-      return conversation?.csatComment ?? null;
+    case 'ratings':
+      return conversation?.ratings ?? DEGRADED_CHATBOT_API.ratings;
     case 'conversationId':
       return conversation?.conversationId ?? null;
+    case 'opening':
+      return state.opening;
+    case 'busy':
+      return state.busy;
+    case 'activeMessageId':
+      return conversation ? getActiveMessageId(conversation) : null;
+    case 'currentNode': {
+      const id = conversation?.currentNodeId ?? null;
+      return id === null ? null : (state.tenant?.tree.nodes[id] ?? null);
+    }
+    case 'disabledChoices':
+      return conversation?.disabledChoices ?? DEGRADED_CHATBOT_API.disabledChoices;
+    case 'history':
+      return state.history;
+    case 'translate':
+      return state.translate ?? DEGRADED_CHATBOT_API.translate;
   }
 }
 
@@ -317,9 +464,8 @@ const isEngineAction = (key: keyof ChatbotAPI): key is keyof typeof ENGINE_ACTIO
 
 /**
  * The bot's API, one key at a time (framework pattern, like `useAuth(key)`): state (`messages`,
- * `choices`, `form`, `isOpen`, `unread`, `canType`, `atEnd`, `status`…) and actions (`open`,
- * `close`, `toggle`, `start`, `choose`, `submit`, `send`, `rateConversation`,
- * `skipCsatComment`, `restart`,
+ * `choices`, `isOpen`, `unread`, `canType`, `ratings`, `status`…) and actions (`open`,
+ * `close`, `toggle`, `start`, `choose`, `send`, `rate`, `restart`,
  * `translate`). Headless: a custom UI renders from it (`appConfig.ai.chatbot.ui: 'headless'`
  * keeps the bot running without the framework window). Without `appConfig.ai.chatbot` (or
  * `ui: 'none'`) every key is the degraded value (`DEGRADED_CHATBOT_API`). Actions are stable
@@ -343,11 +489,7 @@ export function useChatbot<K extends keyof ChatbotAPI>(key: K): ChatbotAPI[K] {
   const isOpen = shell.useOpen();
   lastOpen.set(shell, isOpen);
   const value = useChatbotStore((state) =>
-    key === 'isOpen' ||
-    key === 'open' ||
-    key === 'close' ||
-    key === 'toggle' ||
-    isEngineAction(key)
+    key === 'isOpen' || key === 'open' || key === 'close' || key === 'toggle' || isEngineAction(key)
       ? null
       : selectState(state, key as StateKey)
   );

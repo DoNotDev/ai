@@ -26,6 +26,7 @@ import type { Edge, NodeChangeset } from '@xyflow/react';
 import { Maximize, Minus, Plus } from 'lucide-react';
 
 import { Button, Stack } from '@donotdev/components';
+import { CHAT_AUDIENCES } from '@donotdev/core';
 import type { ChatText, ChatTreeDocument } from '@donotdev/core';
 
 import { getNodeTextUses } from '../document';
@@ -151,8 +152,10 @@ export function ChatTreeCanvas({
     Readonly<Record<string, MeasuredSize>>
   >({});
   const tree = draft.tree;
-  // Opens on the first start point at full size (readable); "Fit view" shows the whole tree.
-  const start = tree.roots[0]?.node;
+  // Opens on the lowest level's welcome step at full size (readable); "Fit view" shows the whole tree.
+  const start = CHAT_AUDIENCES.map((level) => tree.welcome[level]).find(
+    (node) => node !== undefined
+  );
   const initialView = start ? { nodes: [{ id: start }], maxZoom: 1 } : undefined;
 
   const textOf = (text: ChatText) =>
@@ -170,13 +173,12 @@ export function ChatTreeCanvas({
 
   const nodes: ChatFlowNodeType[] = Object.entries(tree.nodes).map(
     ([id, node]) => {
-      const roots: string[] = [];
-      tree.roots.forEach((root, index) => {
-        if (root.node !== id) return;
-        roots.push(
-          `${t('chatbotEditor.roots.position', { position: index + 1 })} · ${describeChatCondition(root.when, facts, t, uiLanguage)}`
-        );
-      });
+      const welcomes = CHAT_AUDIENCES.filter((level) => tree.welcome[level] === id).map(
+        (level) =>
+          t('chatbotEditor.references.welcome', {
+            level: t(`chatbotEntities.options.audience.${level}`),
+          })
+      );
       const lines = getNodeTextUses(id, node)
         .filter((use) => use.role === 'text' || use.role === 'pending')
         .map((use) => {
@@ -204,6 +206,10 @@ export function ChatTreeCanvas({
       const details: string[] = [];
       if (node.kind === 'action')
         details.push(t('chatbotEditor.node.actionIs', { name: node.action }));
+      if (node.kind === 'propose')
+        details.push(t('chatbotEditor.node.sourceIs', { name: node.source }));
+      if (node.kind === 'generate')
+        details.push(t('chatbotEditor.node.tierIs', { tier: t(`chatbotEditor.tier.${node.tier}`) }));
       if (node.kind === 'resolve') {
         details.push(
           t('chatbotEditor.node.resolverIs', {
@@ -212,8 +218,6 @@ export function ChatTreeCanvas({
           })
         );
       }
-      if (node.kind === 'message' && node.awaitsTyping)
-        details.push(t('chatbotEditor.awaitsTyping'));
       const links = getNodeLinks(node);
       const has = (target: string) => Object.hasOwn(tree.nodes, target);
       const size = measured[id];
@@ -229,14 +233,17 @@ export function ChatTreeCanvas({
           nodeId: id,
           kind: node.kind,
           kindLabel: t(`chatbotEditor.kind.${node.kind}`),
-          roots,
+          welcomes,
           lines,
           details,
           choices:
             node.kind === 'menu'
               ? node.choices.map((choice) => ({
                   id: choice.id,
-                  label: textOf(choice.label) || t('chatbotEditor.missingText'),
+                  // The hand-over reply has no label of its own: the hand-over button's title.
+                  label: choice.label
+                    ? textOf(choice.label) || t('chatbotEditor.missingText')
+                    : t('chatbotEditor.replies.contactButton'),
                   audience: describeChatCondition(
                     choice.when,
                     facts,

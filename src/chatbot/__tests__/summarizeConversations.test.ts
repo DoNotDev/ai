@@ -10,7 +10,7 @@ const conversation = (id: string, over: Partial<ChatStoredConversation> = {}): C
   conversationId: id,
   tenantId: 'shop',
   treeVersion: 2,
-  audience: 'guest',
+  audience: 'public',
   language: 'en',
   channel: 'web',
   entry: 'launcher',
@@ -22,8 +22,8 @@ const conversation = (id: string, over: Partial<ChatStoredConversation> = {}): C
   typedCount: 0,
   outcome: 'answered',
   outcomeAction: null,
-  csatScore: null,
-  csatComment: null,
+  ratingsUp: 0,
+  ratingsDown: 0,
   costUsd: 0,
   userId: null,
   ...over,
@@ -33,10 +33,10 @@ describe('summarizeChatConversations', () => {
   const rows = [
     conversation('a'),
     conversation('b', { outcome: 'action', outcomeAction: 'openSignup', entry: 'teaser', device: 'phone' }),
-    conversation('c', { outcome: 'action', outcomeAction: 'contactTeam', audience: 'member', treeVersion: 3 }),
+    conversation('c', { outcome: 'action', outcomeAction: 'contactTeam', audience: 'customer', treeVersion: 3 }),
     conversation('d', { outcome: 'abandoned', audience: null, entry: null, device: null, treeVersion: null }),
-    conversation('e', { csatScore: 3, csatComment: 'Quick', costUsd: 0.25, lastAt: '2026-11-30T11:00:00.000Z' }),
-    conversation('f', { csatScore: 1, costUsd: 0.5, lastAt: '2026-11-30T09:00:00.000Z' }),
+    conversation('e', { ratingsUp: 2, costUsd: 0.25, lastAt: '2026-11-30T11:00:00.000Z' }),
+    conversation('f', { ratingsDown: 1, ratingsUp: 1, costUsd: 0.5, lastAt: '2026-11-30T09:00:00.000Z' }),
   ];
 
   it('counts outcomes, a hand-off action apart from the other actions', () => {
@@ -45,32 +45,23 @@ describe('summarizeChatConversations', () => {
     expect(summarizeChatConversations(rows)).toMatchObject({ handoff: 0, action: 2 });
   });
 
-  it('CSAT (1-3) average, per score, poor count; comments of poor ratings first, then newest, capped', () => {
+  it('answer ratings: 👍 / 👎 totals; the conversations with a 👎, newest first, capped', () => {
     const s = summarizeChatConversations(
-      [
-        ...rows,
-        conversation('g', { csatScore: 2, csatComment: 'Too slow', lastAt: '2026-11-30T08:00:00.000Z' }),
-        conversation('h', { csatScore: 1, csatComment: 'Wrong product', lastAt: '2026-11-30T12:00:00.000Z' }),
-      ],
-      { commentLimit: 2 }
+      [...rows, conversation('g', { ratingsDown: 2, lastAt: '2026-11-30T12:00:00.000Z' })],
+      { downLimit: 1 }
     );
-    expect(s.csat.count).toBe(4);
-    expect(s.csat.average).toBeCloseTo(7 / 4);
-    expect(s.csat.scores).toEqual({ 1: 2, 2: 1, 3: 1 });
-    expect(s.csat.poor).toBe(3);
-    // The newest comment ('e', a good rating, 11:00) comes after every poor one.
-    expect(s.csat.comments).toEqual([
-      { conversationId: 'h', at: '2026-11-30T12:00:00.000Z', score: 1, comment: 'Wrong product', poor: true },
-      { conversationId: 'g', at: '2026-11-30T08:00:00.000Z', score: 2, comment: 'Too slow', poor: true },
+    expect(s.ratings.up).toBe(3);
+    expect(s.ratings.down).toBe(3);
+    expect(s.ratings.downConversations).toEqual([
+      { conversationId: 'g', at: '2026-11-30T12:00:00.000Z', down: 2 },
     ]);
-    expect('thumbs' in s).toBe(false);
     expect(s.costUsd).toBeCloseTo(0.75);
   });
 
   it('breakdowns by audience, device, entry and version, largest first, missing values as null', () => {
     const s = summarizeChatConversations(rows, { handoffActions: ['contactTeam'] });
-    expect(s.by.audience.map((r) => [r.key, r.conversations])).toEqual([['guest', 4], ['member', 1], [null, 1]]);
-    expect(s.by.audience[1]).toMatchObject({ key: 'member', handoff: 1, answered: 0 });
+    expect(s.by.audience.map((r) => [r.key, r.conversations])).toEqual([['public', 4], ['customer', 1], [null, 1]]);
+    expect(s.by.audience[1]).toMatchObject({ key: 'customer', handoff: 1, answered: 0 });
     expect(s.by.device.map((r) => r.key)).toEqual(['desktop', 'phone', null]);
     expect(s.by.entry.find((r) => r.key === 'teaser')).toMatchObject({ conversations: 1, action: 1 });
     expect(s.by.version.map((r) => r.key)).toEqual(['2', '3', null]);
@@ -79,7 +70,7 @@ describe('summarizeChatConversations', () => {
   it('nothing in, empty figures', () => {
     expect(summarizeChatConversations([])).toMatchObject({
       conversations: 0,
-      csat: { count: 0, average: null, scores: { 1: 0, 2: 0, 3: 0 }, poor: 0, comments: [] },
+      ratings: { up: 0, down: 0, downConversations: [] },
       by: { audience: [], device: [], entry: [], version: [] },
     });
   });
@@ -103,30 +94,45 @@ describe('chatConversationsFromTurns', () => {
     userId: seq === 1 ? 'u1' : null,
     page: seq === 1 ? '/shop' : '/cart',
     language: 'en',
-    role: 'user',
-    tier: 'pro',
+    audience: 'pro',
     entry: seq === 1 ? 'teaser' : null,
     device: 'phone',
     ...over,
   });
 
-  it('computes each conversation from its turns (outcome rule, CSAT, cost; old answer ratings ignored)', () => {
+  it("a rating from a later conversation counts in the rated answer's conversation, not as an input (D8)", () => {
+    const [v2, v1] = chatConversationsFromTurns([
+      turn('v1', 1),
+      turn('v2', 1, { at: '2026-12-01T10:00:00.000Z' }),
+      turn('v2', 2, {
+        actor: 'user',
+        at: '2026-12-01T10:01:00.000Z',
+        input: { rating: 'down', ratedSeq: 1, ratedConversationId: 'v1' },
+      }),
+    ]);
+    expect(v1).toMatchObject({ conversationId: 'v1', ratingsDown: 1 });
+    expect(v2).toMatchObject({ conversationId: 'v2', ratingsDown: 0, outcome: 'abandoned' });
+  });
+
+  it('computes each conversation from its turns (outcome rule, ratings, cost)', () => {
     const conversations = chatConversationsFromTurns([
-      // a: typed, rated an answer (old data, ignored), an action ran, CSAT with a comment.
-      turn('a', 3, { actor: 'user', input: { feedback: { seq: 2, rating: 'up' } } as never }),
+      // a: typed, rated the first answer 👎 then 👍 (latest wins), an action ran, a former end rating.
+      turn('a', 3, { actor: 'user', input: { rating: 'down', ratedSeq: 1 } }),
       turn('a', 1),
       turn('a', 2, { actor: 'user', input: { text: 'hi' }, cost: { provider: 'p', model: 'm', inputTokens: 1, outputTokens: 0, usd: 0.25 } }),
-      turn('a', 4, { actor: 'user', input: { feedback: { seq: 2, rating: 'down' } } as never }),
+      turn('a', 4, { actor: 'user', input: { rating: 'up', ratedSeq: 1 } }),
       turn('a', 5, { outputs: [{ type: 'action', action: 'contactSupport' }] }),
       turn('a', 6, { actor: 'user', input: { csat: { score: 3, comment: 'Quick' } } }),
-      // b: reached an end; c: nothing.
-      turn('b', 1, { ended: true, treeVersion: 3 }),
-      turn('c', 1, { role: null, tier: null }),
+      // b: a pick answered by the bot; c: nothing but the bot's first message.
+      turn('b', 1, { treeVersion: 3 }),
+      turn('b', 2, { actor: 'user', input: { choiceId: 'x' }, treeVersion: 3 }),
+      turn('b', 3, { treeVersion: 3 }),
+      turn('c', 1, { audience: null }),
     ]);
     expect(conversations.map((c) => c.conversationId)).toEqual(['a', 'b', 'c']);
     const [a, b, c] = conversations;
     expect(a).toMatchObject({
-      audience: 'user/pro',
+      audience: 'pro',
       entry: 'teaser',
       firstPage: '/shop',
       device: 'phone',
@@ -136,8 +142,8 @@ describe('chatConversationsFromTurns', () => {
       typedCount: 1,
       outcome: 'action',
       outcomeAction: 'contactSupport',
-      csatScore: 3,
-      csatComment: 'Quick',
+      ratingsUp: 1,
+      ratingsDown: 0,
       costUsd: 0.25,
       userId: 'u1',
     });

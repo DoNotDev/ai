@@ -11,27 +11,15 @@
 
 import type { ComponentType, ReactNode } from 'react';
 
-import type { ChatText, ChatTurnContext } from '@donotdev/core';
+import type { ChatbotHistory, ChatText, ChatTurnContext } from '@donotdev/core';
 import type { ChatTurnRecord } from '@donotdev/core';
 
-import type { ChatEngine } from '../types';
-import type { UseChatEngineConfig } from './useChatEngine';
+import type { ChatbotEngineConfig } from './botRuntime';
 
 /** Renders one card item of an app-defined kind. */
 export type ChatCardRenderer = ComponentType<{
   item: Readonly<Record<string, unknown>>;
-  engine: ChatEngine;
 }>;
-
-/**
- * Uploads a picture of an `image` ask field and returns its reference (URL or storage key, at most
- * `CHAT_IMAGE_REF_MAX` characters): the answer resolvers read. Rejects on failure (the field shows
- * an error and the visitor can try again).
- */
-export type ChatImageUploader = (
-  file: File,
-  context: { fieldId: string; conversationId: string }
-) => Promise<string>;
 
 /** Proactive message shown next to the launcher (see {@link ChatWidgetProps.teaser}). */
 export interface ChatTeaser {
@@ -41,18 +29,19 @@ export interface ChatTeaser {
   delayMs: number;
   /**
    * Node the conversation starts at when the bubble is clicked: the topic the bubble offers
-   * (e.g. an advice form), so the visitor never has to ask again on the general welcome.
+   * (e.g. an advice question), so the visitor never has to ask again on the general welcome.
    * Absent: the tree's root, like the launcher. An unknown node throws on click (fail loud).
    */
   start?: string;
 }
 
 /** Props of the `ChatWidget` (one tenant: a published bot's, or a code-defined one). */
-export interface ChatWidgetProps extends Omit<UseChatEngineConfig, 'onTurn' | 'csat'> {
+export interface ChatWidgetProps extends Omit<ChatbotEngineConfig, 'onTurn'> {
   /**
-   * A new visitor's tree is loading (role, tier or language changed): the launcher stays in
+   * A new visitor's tree is loading (audience or language changed), or the bot is busy after a
+   * user change (`userChangeDelayMs`): the launcher stays in
    * place, disabled with `aria-busy` and small animated dots, an open panel shows the typing dots
-   * and takes no input. The widget is replaced by the new release's once it is read.
+   * and takes no input. The bot's store moves it to the new release's engine once it is read.
    */
   busy?: boolean;
   /**
@@ -63,14 +52,22 @@ export interface ChatWidgetProps extends Omit<UseChatEngineConfig, 'onTurn' | 'c
    */
   onTurn?: (turn: ChatTurnRecord, context: ChatTurnContext) => void | Promise<void>;
   /**
+   * The visitor's past conversations: the header's History button opens their list (date,
+   * opening line); a row opens one read-only (its answers can still be rated,
+   * `rateStored`), with a back arrow. Absent: no History button. The published bot sets
+   * it for a signed-in visitor.
+   */
+  history?: ChatbotHistory;
+  /**
    * Panel title, on one line in the header (tenant namespace, `ns:key` quotes another): it is the
    * only AI notice (name the bot as one, e.g. "Assistant"). Default: `ai:chatbot.defaults.title`.
    */
   title?: ChatText;
   /**
-   * Avatar, drawn twice: in the launcher and, small, in the panel header (`placement`).
-   * Give each placement its own DOM ids (e.g. SVG gradient ids). `speaking` is true while
-   * the bot is running a node. Default: the framework's bot icon.
+   * Avatar, by `placement`: `launcher` in the launcher and, large and centred, in the panel's
+   * welcome layout (W7: the launcher is never on screen with the panel); `header`, small, in the
+   * panel header. Give each placement its own DOM ids (e.g. SVG gradient ids). `speaking` is true
+   * while the bot is running a node. Default: the framework's bot icon.
    */
   avatar?: ChatAvatar;
   /** Accessible label of the launcher (tenant namespace). Default: `ai:chatbot.defaults.launcher`. */
@@ -101,31 +98,21 @@ export interface ChatWidgetProps extends Omit<UseChatEngineConfig, 'onTurn' | 'c
    */
   defaultOpen?: boolean;
   /**
-   * Required when the tree has an `image` ask field: uploads the picture and returns its
-   * reference. A tree with an image field and no uploader throws when the form renders.
-   */
-  uploadImage?: ChatImageUploader;
-  /**
    * Dictation: the typing bar's round button is a mic while the field is empty (stop while
    * listening, the words shown live in the field). On-device only (`processLocally`, no audio
    * leaves the device), where the browser supports it. Default true.
    */
   dictation?: boolean;
-  /** "Download the conversation" icon in the header (plain-text transcript). Default true. */
-  transcript?: boolean;
   /**
-   * End rating: a bot message with three reply buttons (😞 😐 😊, stored 1-3) once the conversation
-   * reaches an end, and before a hand-over action (`handoffActions`) runs; once per
-   * conversation, optional for the visitor. After 😞 or 😐 the bot asks what went wrong and the
-   * visitor's next typed message is the comment (a Skip button too); after 😊 it thanks.
-   * Default true.
+   * "Download the conversation" icon in the header (plain-text transcript). Opt-in, for
+   * support-style bots whose users keep conversations as records. Default false.
    */
-  csat?: boolean;
+  transcript?: boolean;
   /** Called with every error thrown by an engine call (also logged with `console.error`). */
   onError?: (error: Error) => void;
 }
 
-/** Avatar renderer of the widget (launcher and header). */
+/** Avatar renderer of the widget: `launcher` (the launcher, and the panel's welcome layout) and `header`. */
 export type ChatAvatar = (state: {
   speaking: boolean;
   open: boolean;
@@ -141,16 +128,5 @@ export type ChatAvatar = (state: {
  * runs (`registerChatbotLauncher`).
  */
 export type ChatBotWidgetOptions = Partial<
-  Pick<
-    ChatWidgetProps,
-    | 'title'
-    | 'teaser'
-    | 'defaultOpen'
-    | 'uploadImage'
-    | 'dictation'
-    | 'transcript'
-    | 'csat'
-    | 'persist'
-    | 'restartOnFacts'
-  >
+  Pick<ChatWidgetProps, 'title' | 'teaser' | 'defaultOpen' | 'dictation' | 'transcript'>
 >;
