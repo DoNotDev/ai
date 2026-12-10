@@ -9,47 +9,57 @@
  * know nothing of the visitor), owner 2026-12-01. Each with
  * a soft `--shadow-sm`; consecutive messages of one sender grouped (small gap; the group's first
  * bubble has the tail: a square top corner and a small nib on the speaker's side); the time
- * inside each bubble at its bottom end, with the visitor's delivery ticks (clock, ✓ saved, ✓✓
- * answered). Choices attach under the bubble (reply buttons, or a list: `ChatChoices`), which
- * then takes the full row width (every menu bubble alike, however short its text). An answered
- * menu folds to its latest pick with a « Change answer » link that opens it again (D5, W4); those
- * that cannot be picked now are disabled; a pick draws no visitor bubble. Every bot message has a
- * small 👎 / 👍 pair (D4, D8: icon buttons, `aria-pressed`, the active one marked). Cards
- * stack under the message, one row each (at most
- * `CHAT_CARDS_MAX`). Bubbles have no menu and nothing on hover (owner 2026-12-01, C11b): the
- * text is plain selectable text, so the browser's own copy and the phone's text selection work;
- * screen readers get every message from the log. Typing dots (small, muted) while the bot works;
- * a lookup's pending line is read by screen readers only.
- * A visually hidden speaker heading names each message for screen readers.
+ * inside each bubble at its bottom end, with the visitor's delivery ticks (clock, ✓ saved by the
+ * server, ✓✓ answered). A message's buttons sit under it on the visitor's side (`ChatChoices`)
+ * until one is pressed: the press is the visitor's own bubble with the pressed title, its pencil
+ * brings the buttons back (D5). One message is one bubble (owner 2026-12-10): its own text and its
+ * content's text share it, with « Anything else? » last on a completed write (`followUp`). A
+ * message is drawn whole, as the store built it (owner rule 2026-12-10), its live part with it:
+ * the open step as the bot's question with its choices (or the host's step component for its
+ * format or field), [Passer] when optional and [Annuler]; the summary before a write as the
+ * visitor's answers, each a bubble with its pencil, then [Envoyer] and [Annuler]; the buttons on
+ * offer. A text or number answer's pencil edits it in place, inside its bubble (✓ or Enter saves,
+ * ✕ or Escape cancels; owner 2026-12-10); a choice's pencil reopens its step. Every bot message the
+ * server numbered (`seq`) has a small 👎 / 👍 pair (D4, D8: icon buttons, `aria-pressed`, the
+ * active one marked). A store error is a bot bubble with its text. Links are the bubble's anchors.
+ * Cards stack under the message, one row each (at most {@link CHAT_CARDS_MAX}). Bubbles have no
+ * menu and nothing on hover (owner 2026-12-01, C11b): the text is plain selectable text, so the
+ * browser's own copy and the phone's text selection work; screen readers get every message from
+ * the log. A visually hidden speaker heading names each message for screen readers.
  *
- * @version 0.2.0
+ * @version 0.4.0
  * @since 0.3.3
  * @author AMBROISE PARK Consulting
  */
 
+import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { Check, CheckCheck, Clock3, ThumbsDown, ThumbsUp } from 'lucide-react';
+import { Check, CheckCheck, Clock3, Pencil, ThumbsDown, ThumbsUp, X } from 'lucide-react';
 
-import { Alert, Button, VisuallyHidden } from '@donotdev/components';
-import type { ChatOutput, ChatRating } from '@donotdev/core';
-import { CHAT_CARDS_MAX } from '@donotdev/core';
+import { Button, Textarea, VisuallyHidden } from '@donotdev/components';
+import { CHAT_ANSWER_REASONS } from '@donotdev/core';
+import type { ChatMessage, ChatPress, ChatRating, ChatSummaryLine } from '@donotdev/core';
 
-import type { ChatMessage } from '../types';
 import { useChatbot } from '../useChatbot';
-import { runChatbotCall } from './botRuntime';
 import { ChatChoices } from './ChatChoices';
-import { splitLinks } from './helpers';
+import type { ChatReply } from './ChatChoices';
+import { MAX_HEIGHT, fitHeight } from './ChatTextField';
+import { TOUCH_QUERY, reportChatbotError, splitLinks, textsOf } from './helpers';
 import type { ChatMessageLayout, ChatTicks } from './helpers';
+import { BUBBLE_RADIUS, NIB, botBubbleStyle, botNibStyle, bubbleBase, nibBase } from './panelFrame';
 import { useChatShell } from './shell';
-import type { ChatCardRenderer } from './types';
+import type { ChatCardRenderer, ChatStepRenderer } from './types';
 
-/** The 👎 👍 pair of an answer (`engine.rate`), on its last bubble's time line. */
+/** Most cards a message shows. */
+export const CHAT_CARDS_MAX = 10;
+
+/** The 👎 👍 pair of an answer (the `rate` capability), on its last bubble's time line. */
 export interface ChatAnswerRating {
   /** The visitor's rating of this answer, null when none. */
   value: ChatRating | null;
   /** Rates the answer; `null` clears it (the active thumb tapped again). */
   onRate: (value: ChatRating | null) => void;
-  /** Not tappable (a new tree is loading). Rating works while the bot answers. */
+  /** Not tappable: the bot works (busy, a rating included) or the visitor's bot reloads. */
   disabled: boolean;
 }
 
@@ -60,28 +70,48 @@ export interface ChatMessageViewProps {
   layout: ChatMessageLayout;
   /** Visitor messages: delivery ticks. */
   ticks?: ChatTicks;
-  /** Menu messages: the visitor's latest pick; an answered menu folds to it (W4). */
-  picked?: string;
-  /** Menu messages: the replies that cannot be picked now (disabled). */
-  unavailable?: readonly string[];
+  /** Messages with buttons: the index of the visitor's latest press; answered buttons hide. */
+  picked?: number;
+  /** Messages with buttons: answered, but brought back by the pencil of its press (they show). */
+  reopened?: boolean;
+  /** Messages with buttons: one was pressed (the window closes buttons it brought back). */
+  onPicked?: () => void;
+  /** A press's bubble: its pencil brings the buttons back. */
+  onEdit?: () => void;
+  /** A summary answer edited in place was saved or cancelled (its field went: the window takes the focus). */
+  onEditEnd?: () => void;
+  /** Phone layout (touch): replies at the full touch-target height. */
+  compact: boolean;
   cards: Readonly<Record<string, ChatCardRenderer>> | undefined;
+  /** The host's step components, by the step's format or field name. */
+  steps: Readonly<Record<string, ChatStepRenderer>> | undefined;
   speaker: string;
   /** UI language (bubbles format their time with it). */
   language: string;
-  /** An answer (`isChatAnswer`): its 👎 👍 pair, on the last text bubble's time line. */
+  /** A numbered bot message: its 👎 👍 pair, on the last text bubble's time line. */
   rating?: ChatAnswerRating;
-  /**
-   * The bot is answering or a new tree is loading: replies render disabled until it is done (a
-   * tap waits, as on any running step).
-   */
+  /** The bot is answering: buttons and the pencil wait. */
   locked?: boolean;
 }
 
-/** Bubble corner radius: the theme's floating-surface radius. */
-const BUBBLE_RADIUS = 'var(--radius-floating)';
-/** Gap above the first message of a sender group, and between grouped messages. */
+/** A message's buttons: on the visitor's side, under the bot's bubble. */
+const repliesRowStyle = {
+  alignSelf: 'flex-end',
+  maxWidth: '85%',
+} as const;
+
+/** Gap above the first message of a sender group (the visitor's live replies too), and between grouped messages. */
 const GROUP_GAP = 'var(--gap-sm)';
 const GROUPED_GAP = 'calc(var(--gap-sm) / 4)';
+
+/**
+ * The live replies (a step's, the summary's, the buttons on offer): the visitor's turn, so one
+ * sender-group gap below the bot, as a typed answer.
+ */
+const liveRowStyle = {
+  ...repliesRowStyle,
+  marginBlockStart: GROUP_GAP,
+} as const;
 
 /** One row of the transcript: the bubble on its sender's side. */
 const rowBotStyle = {
@@ -95,23 +125,6 @@ const rowBotStyle = {
 const rowUserStyle = {
   ...rowBotStyle,
   alignSelf: 'flex-end',
-} as const;
-
-/** Bubble card: text on top, attached reply buttons under it, clipped to the bubble's corners. */
-const bubbleBase = {
-  position: 'relative',
-  minWidth: 0,
-  borderRadius: BUBBLE_RADIUS,
-  overflowWrap: 'anywhere',
-  lineHeight: 'var(--line-height)',
-  WebkitTouchCallout: 'none',
-} as const;
-
-const botBubbleStyle = {
-  ...bubbleBase,
-  background: 'var(--chat-bubble-in)',
-  color: 'var(--card-foreground)',
-  boxShadow: 'var(--shadow-sm)',
 } as const;
 
 const userBubbleStyle = {
@@ -131,43 +144,13 @@ const userTailStyle = {
   borderStartEndRadius: 'var(--radius-none)',
 } as const;
 
-/**
- * The tail's nib: a small right triangle outside the square corner, its flat side on the
- * bubble's top line (WhatsApp). Border triangle on logical sides: it mirrors in right-to-left.
- */
-const NIB = 'var(--gap-sm)';
-const nibBase = {
-  position: 'absolute',
-  insetBlockStart: 0,
-  width: 0,
-  height: 0,
-  pointerEvents: 'none',
-} as const;
-const botNibStyle = {
-  ...nibBase,
-  insetInlineStart: `calc(-1 * ${NIB})`,
-  borderBlockStart: `${NIB} solid var(--chat-bubble-in)`,
-  borderInlineStart: `${NIB} solid transparent`,
-} as const;
+/** The visitor's nib (the bot's is `botNibStyle`, shared with the typing dots). */
 const userNibStyle = {
   ...nibBase,
   insetInlineEnd: `calc(-1 * ${NIB})`,
   borderBlockStart: `${NIB} solid var(--chat-bubble-out)`,
   borderInlineEnd: `${NIB} solid transparent`,
 } as const;
-
-/**
- * A bubble carrying reply buttons (WhatsApp interactive message) takes the row's full width,
- * however short its text ("Anything else?"): every menu bubble is as wide as the others and
- * its buttons span it.
- */
-const rowBotRepliesStyle = {
-  ...rowBotStyle,
-  width: rowBotStyle.maxWidth,
-} as const;
-const BUBBLE_FILL = { flex: '1 1 auto' } as const;
-const botRepliesStyle = { ...botBubbleStyle, ...BUBBLE_FILL } as const;
-const botTailRepliesStyle = { ...botTailStyle, ...BUBBLE_FILL } as const;
 
 const bubbleTextStyle = {
   padding: 'calc(var(--gap-sm) * 0.75) var(--gap-sm) calc(var(--gap-sm) * 0.75) var(--gap-sm)',
@@ -203,45 +186,11 @@ const metaStyle = {
 const metaInTextStyle = { position: 'relative' } as const;
 
 const tickIconStyle = { width: '1.15em', height: '1.15em' } as const;
+/** ✓✓ answered: the brand's accent, as the send button (WhatsApp's blue ticks). */
 const answeredTickStyle = {
   ...tickIconStyle,
-  color: 'var(--primary)',
+  color: 'var(--accent)',
 } as const;
-
-/**
- * Typing dots: the bot is working (a lookup, the typed-text router). One indicator, WhatsApp's:
- * small muted dots in a bot bubble; the header's status says "typing" in words.
- */
-const dotsBubbleStyle = {
-  ...botBubbleStyle,
-  alignSelf: 'flex-start',
-  display: 'inline-flex',
-  alignItems: 'center',
-  padding: 'var(--gap-sm) var(--gap-md)',
-} as const;
-const dotsBubbleTailStyle = {
-  ...dotsBubbleStyle,
-  borderStartStartRadius: 'var(--radius-none)',
-} as const;
-const dotsStyle = {
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: 'calc(var(--gap-sm) / 2)',
-  height: 'var(--icon-sm)',
-} as const;
-const dotBase = {
-  width: 'calc(var(--gap-sm) / 2)',
-  height: 'calc(var(--gap-sm) / 2)',
-  borderRadius: 'var(--radius-full)',
-  background: 'var(--muted-foreground)',
-  opacity: 'var(--opacity-muted)',
-  animation: 'bounce 1.2s var(--ease-in-out) infinite',
-} as const;
-const DOT_STYLES = [
-  dotBase,
-  { ...dotBase, animationDelay: '0.15s' },
-  { ...dotBase, animationDelay: '0.3s' },
-] as const;
 
 /**
  * Cards: the conversation's full width (owner 2026-12-01: dense results that use the width,
@@ -336,9 +285,38 @@ const footerTimeStyle = {
   lineHeight: 1,
   color: 'var(--muted-foreground)',
 } as const;
+/** A pick's time and ticks on its last line, after the pencil. */
+const footerMetaStyle = {
+  ...footerTimeStyle,
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: 'calc(var(--gap-sm) / 4)',
+} as const;
+/** The pencil of a pick: a rating thumb's glyph and target (owner 2026-12-09: small, in the bubble). */
+const PENCIL_GLYPH = <Pencil size={THUMB_ICON} aria-hidden="true" />;
+/** An answer edited in place: ✕ and ✓, the pencil's size and target (owner 2026-12-10). */
+const CANCEL_GLYPH = <X size={THUMB_ICON} aria-hidden="true" />;
+const SAVE_GLYPH = <Check size={THUMB_ICON} aria-hidden="true" />;
+
+/** An answer edited in place: its bubble spans the row, the field fills it. */
+const editRowStyle = { ...rowUserStyle, width: '85%' } as const;
+const editBubbleStyle = { flex: '1 1 auto' } as const;
+/** The field inside the bubble: the bubble's text look, growing to five lines, then scrolling. */
+const editFieldStyle = {
+  display: 'block',
+  width: '100%',
+  resize: 'none',
+  maxHeight: MAX_HEIGHT,
+  overflowY: 'hidden',
+  padding: 0,
+  font: 'inherit',
+  lineHeight: 'var(--line-height)',
+  color: 'inherit',
+  background: 'transparent',
+} as const;
 
 /** An answer's 👎 👍; the active one tapped again clears the rating. */
-export function RatingPair({ rating }: { rating: ChatAnswerRating }) {
+function RatingPair({ rating }: { rating: ChatAnswerRating }) {
   const { t } = useChatShell().useTranslation('ai');
   const thumb = (value: ChatRating) => {
     const active = rating.value === value;
@@ -366,7 +344,7 @@ export function RatingPair({ rating }: { rating: ChatAnswerRating }) {
 }
 
 /** Text with its URLs and e-mail addresses as links (no HTML is rendered from the text). */
-export function LinkedText({ text }: { text: string }) {
+function LinkedText({ text }: { text: string }) {
   return (
     <>
       {splitLinks(text).map((part, index) =>
@@ -388,36 +366,37 @@ export function LinkedText({ text }: { text: string }) {
   );
 }
 
-/** Three bouncing dots: the bot is typing. */
-export function ChatTypingDots({ label }: { label: string }) {
-  return (
-    <span style={dotsStyle} role="img" aria-label={label}>
-      {DOT_STYLES.map((style, index) => (
-        <span key={index} style={style} />
-      ))}
-    </span>
-  );
-}
+/** One link of a message's content (a capability's answer). */
+type ChatLink = NonNullable<NonNullable<ChatMessage['content']>['links']>[number];
+
+/** A link a capability answered with: http(s) and mailto only (anything else is its title alone). */
+const SAFE_LINK = /^(https?:\/\/|mailto:)/i;
 
 /**
- * The bot's typing dots in a bot bubble (with the tail when it starts a group): the only visible
- * indicator. `text` (a lookup's pending line) is for screen readers only, visually hidden.
+ * A message's links, after its text in the same bubble, one per line, as the same anchors as
+ * {@link LinkedText}, titled. `afterText`: a text precedes them (a line break before the first).
  */
-export function ChatTypingBubble({
-  label,
-  tail,
-  text,
-}: {
-  label: string;
-  tail: boolean;
-  text?: string;
-}) {
+function ChatLinks({ links, afterText }: { links: readonly ChatLink[]; afterText: boolean }) {
   return (
-    <div style={tail ? dotsBubbleTailStyle : dotsBubbleStyle}>
-      {tail ? <span style={botNibStyle} aria-hidden="true" /> : null}
-      <ChatTypingDots label={label} />
-      {text ? <VisuallyHidden>{text}</VisuallyHidden> : null}
-    </div>
+    <>
+      {links.map((link, index) => (
+        <span key={index}>
+          {index > 0 || afterText ? '\n' : null}
+          {SAFE_LINK.test(link.url) ? (
+            <a
+              href={link.url}
+              target={link.url.toLowerCase().startsWith('mailto:') ? undefined : '_blank'}
+              rel="noopener noreferrer"
+              style={linkStyle}
+            >
+              {link.title}
+            </a>
+          ) : (
+            link.title
+          )}
+        </span>
+      ))}
+    </>
   );
 }
 
@@ -439,47 +418,168 @@ interface BubbleProps {
   tail: boolean;
   /** Shown text (already translated). */
   text: string;
+  /** The message's links, in its last text bubble after the text. */
+  links?: readonly ChatLink[];
   time: string;
   ticks?: ChatTicks;
-  /** Replies attached under the text. */
-  replies?: ReactNode;
+  /** A visitor's pick: its pencil, on the bubble's last line where an answer has its rating. */
+  edit?: ReactNode;
+  /** A summary answer edited in place: the field inside the bubble, ✕ ✓ on its last line. */
+  editor?: AnswerEditorProps;
   /** An answer's last bubble: 👎 👍 on its time line. */
   rating?: ChatAnswerRating;
 }
 
-/** One text bubble: text, time and ticks inside; replies under. */
-function Bubble({ isUser, tail, text, time, ticks, replies, rating }: BubbleProps) {
+/** Props of {@link AnswerEditor}. */
+interface AnswerEditorProps {
+  /** The answer as the summary shows it: the field opens with it. */
+  value: string;
+  /** Accessible name (the step's title, translated). */
+  label: string;
+  /** Most characters of the answer (its step's, see `ChatbotAPI.textMax`). */
+  maxLength: number;
+  /** The bot works: ✓ and ✕ wait. */
+  locked: boolean;
+  /** ✓ or Enter: the new text. */
+  onSave: (text: string) => void;
+  /** ✕ or Escape: the answer as it was. */
+  onCancel: () => void;
+}
+
+/**
+ * A summary answer edited in place, inside its bubble (WhatsApp's, Discord's edit; owner
+ * 2026-12-10): the text turns into a field holding it, focused, growing with its text; ✕ and ✓ on
+ * the bubble's last line, as small as its pencil. Keys: Escape cancels (the window stays: it
+ * ignores Escape from `[data-chat-edit]`); Enter saves and Shift+Enter adds a line on a desktop,
+ * while on a touch screen Enter adds a line and ✓ saves (the typing bar's rule).
+ */
+function AnswerEditor({ value, label, maxLength, locked, onSave, onCancel, time }: AnswerEditorProps & { time: string }) {
+  const { t } = useChatShell().useTranslation('ai');
+  const fieldRef = useRef<HTMLTextAreaElement>(null);
+  // The answer this edit opened on (a later value is not this edit's).
+  const [initial] = useState(value);
+
+  // Opens on the answer, the caret at its end.
+  useEffect(() => {
+    const field = fieldRef.current;
+    if (!field) return;
+    field.value = initial;
+    fitHeight(field);
+    field.focus({ preventScroll: true });
+    field.setSelectionRange(initial.length, initial.length);
+  }, [initial]);
+
+  const save = () => {
+    const field = fieldRef.current;
+    if (field && !locked) onSave(field.value);
+  };
+
+  return (
+    <>
+      <div style={bubbleTextStyle}>
+        <Textarea
+          ref={fieldRef}
+          name="answer"
+          bare
+          aria-label={label}
+          maxLength={maxLength}
+          rows={1}
+          style={editFieldStyle}
+          data-chat-edit=""
+          onInput={(event) => fitHeight(event.currentTarget)}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              onCancel();
+            } else if (
+              event.key === 'Enter' &&
+              !event.shiftKey &&
+              !event.nativeEvent.isComposing &&
+              !window.matchMedia(TOUCH_QUERY).matches
+            ) {
+              event.preventDefault();
+              save();
+            }
+          }}
+        />
+      </div>
+      <div style={answerFooterStyle}>
+        <div style={ratingRowStyle}>
+          <Button
+            variant="ghost"
+            display="full"
+            icon={CANCEL_GLYPH}
+            style={thumbStyle}
+            aria-label={t('chatbot.step.cancel')}
+            title={t('chatbot.step.cancel')}
+            disabled={locked}
+            onClick={onCancel}
+          />
+          <Button
+            variant="ghost"
+            display="full"
+            icon={SAVE_GLYPH}
+            style={thumbStyle}
+            aria-label={t('chatbot.step.confirm')}
+            title={t('chatbot.step.confirm')}
+            disabled={locked}
+            onClick={save}
+          />
+        </div>
+        <time style={footerTimeStyle}>{time}</time>
+      </div>
+    </>
+  );
+}
+
+/** One text bubble: text, time and ticks inside; an answer's rating or a pick's pencil on its last line. */
+function Bubble({ isUser, tail, text, links, time, ticks, edit, editor, rating }: BubbleProps) {
+  /** The text and its links; `end` (the time's room) closes its last line. */
+  const body = (end?: ReactNode) => (
+    <>
+      {isUser ? text : <LinkedText text={text} />}
+      {links ? <ChatLinks links={links} afterText={text !== ''} /> : null}
+      {end}
+    </>
+  );
+
   const base = isUser
     ? tail
       ? userTailStyle
       : userBubbleStyle
-    : replies
-      ? tail
-        ? botTailRepliesStyle
-        : botRepliesStyle
-      : tail
-        ? botTailStyle
-        : botBubbleStyle;
+    : tail
+      ? botTailStyle
+      : botBubbleStyle;
 
   return (
-    <div style={isUser ? rowUserStyle : replies ? rowBotRepliesStyle : rowBotStyle}>
-      <div style={base}>
+    <div style={editor ? editRowStyle : isUser ? rowUserStyle : rowBotStyle}>
+      <div style={editor ? { ...base, ...editBubbleStyle } : base}>
         {tail ? <span style={isUser ? userNibStyle : botNibStyle} aria-hidden="true" /> : null}
-        {rating ? (
+        {editor ? (
+          <AnswerEditor {...editor} time={time} />
+        ) : rating ? (
           <>
-            <div style={bubbleTextStyle}>
-              <LinkedText text={text} />
-            </div>
+            <div style={bubbleTextStyle}>{body()}</div>
             <div style={answerFooterStyle}>
               <RatingPair rating={rating} />
               <time style={footerTimeStyle}>{time}</time>
             </div>
           </>
+        ) : edit ? (
+          <>
+            <div style={bubbleTextStyle}>{body()}</div>
+            <div style={answerFooterStyle}>
+              {edit}
+              <span style={footerMetaStyle}>
+                <time>{time}</time>
+                {ticks ? <Ticks ticks={ticks} /> : null}
+              </span>
+            </div>
+          </>
         ) : (
           <div style={metaInTextStyle}>
             <div style={bubbleTextStyle}>
-              {isUser ? text : <LinkedText text={text} />}
-              <span aria-hidden="true" style={isUser ? metaSpacerUserStyle : metaSpacerBotStyle} />
+              {body(<span aria-hidden="true" style={isUser ? metaSpacerUserStyle : metaSpacerBotStyle} />)}
             </div>
             <span style={metaStyle}>
               <time>{time}</time>
@@ -487,147 +587,279 @@ function Bubble({ isUser, tail, text, time, ticks, replies, rating }: BubbleProp
             </span>
           </div>
         )}
-        {replies}
       </div>
     </div>
   );
 }
 
-/** One transcript message. */
+/** One transcript message, drawn whole with its live part (a step, the summary, the buttons on offer). */
 export function ChatMessageView({
   message,
   layout,
   ticks,
   cards,
+  steps,
   speaker,
   language,
   picked,
-  unavailable,
+  reopened = false,
+  onPicked,
+  onEdit,
+  onEditEnd,
+  compact,
   rating,
   locked = false,
 }: ChatMessageViewProps) {
-  const tt = useChatbot('translate');
   const choose = useChatbot('choose');
+  const cancel = useChatbot('cancel');
+  const edit = useChatbot('edit');
   const { t } = useChatShell().useTranslation('ai');
+  /** A multi-select step's options picked so far (a new step is a new message: it starts empty). */
+  const [toggled, setToggled] = useState<readonly unknown[]>([]);
+  /** The summary answer edited in place (its field), or null. */
+  const [editing, setEditing] = useState<string | null>(null);
   const isUser = message.actor === 'user';
+  const live = message.live;
+  const step = live?.step;
+  // An edit in place lasts while its answer is on screen.
+  if (editing !== null && !live?.summary?.some((line) => line.field === editing)) setEditing(null);
   const time = new Date(message.at).toLocaleTimeString(language, {
     hour: '2-digit',
     minute: '2-digit',
   });
-  const { outputs } = message;
-  const firstShown = outputs.findIndex((output) => output.type !== 'action');
-  /** An answer's pair sits on its last text bubble; without one, on its own line under it. */
-  const lastText = outputs.findLastIndex((output) => output.type === 'text');
 
-  /** The menu's choices, when they follow output `index`. */
-  const choicesAfter = (index: number) => {
-    const next = outputs[index + 1];
-    return next?.type === 'choices' ? next : null;
-  };
-
-  /** A menu's replies: folded to the latest pick once answered; disabled when it cannot be picked now. */
-  const menuChoices = (choices: Extract<ChatOutput, { type: 'choices' }>, title: string) => (
-    <ChatChoices
-      replies={choices.choices.map((choice) => ({
-        id: choice.id,
-        label: tt(choice.label),
-        picked: choice.id === picked,
-        disabled: unavailable?.includes(choice.id) ?? false,
-      }))}
-      title={title}
+  /** A pencil: a press's (brings its buttons back) or a summary answer's (edits it). */
+  const pencil = (onClick: () => void) => (
+    <Button
+      variant="ghost"
+      display="full"
+      icon={PENCIL_GLYPH}
+      style={thumbStyle}
+      aria-label={t('chatbot.changeAnswer')}
+      title={t('chatbot.changeAnswer')}
       disabled={locked}
-      onPick={(id) => {
-        void runChatbotCall(() => choose(id, choices.nodeId, message.id));
-      }}
+      onClick={onClick}
     />
   );
 
-  const renderOutput = (output: ChatOutput, index: number) => {
-    const tail = layout.groupStart && index === firstShown;
-    switch (output.type) {
-      case 'text':
-      case 'userText': {
-        const text = output.type === 'text' ? tt(output.text) : output.value;
-        const choices = choicesAfter(index);
-        const replies = choices ? menuChoices(choices, text) : undefined;
-        return (
-          <Bubble
-            key={index}
-            isUser={isUser}
-            tail={tail}
-            text={text}
-            time={time}
-            ticks={isUser ? ticks : undefined}
-            replies={replies}
-            rating={index === lastText ? rating : undefined}
-          />
-        );
-      }
-      case 'choices': {
-        // Attached to the text before it; alone (a menu without text), in a bubble of the bot's
-        // row (same width limit as a text bubble), named by the node's question (the message's
-        // first text), else the speaker.
-        if (outputs[index - 1]?.type === 'text') return null;
-        const question = outputs.find((o) => o.type === 'text');
-        return (
-          <div key={index} style={rowBotRepliesStyle}>
-            <div style={tail ? botTailRepliesStyle : botRepliesStyle}>
-              {tail ? <span style={botNibStyle} aria-hidden="true" /> : null}
-              {menuChoices(output, question?.type === 'text' ? tt(question.text) : speaker)}
-            </div>
-          </div>
-        );
-      }
-      case 'cards': {
-        const Renderer = cards?.[output.kind];
-        if (!Renderer) {
-          throw new Error(
-            `[ChatBot] no card renderer for kind "${output.kind}": pass it in the "cards" prop`
-          );
-        }
-        return (
-          <div key={index} style={cardRowStyle}>
-            {output.items.slice(0, CHAT_CARDS_MAX).map((item, itemIndex) => (
-              <div key={itemIndex} style={cardItemStyle}>
-                <Renderer item={item} />
-              </div>
-            ))}
-          </div>
-        );
-      }
-      case 'action':
-        return null;
-      case 'pending':
-        return (
-          <ChatTypingBubble
-            key={index}
-            label={t('chatbot.status.typing')}
-            tail={tail}
-            text={output.text ? tt(output.text) : undefined}
-          />
-        );
-      case 'error':
-        return <Alert key={index} variant="error" description={tt(output.text)} />;
-    }
+  const error = message.error;
+  const invalid = step?.invalid;
+  // A store error is a bot bubble: the server's issues when it gave some, else its locale text. A
+  // step asked again says why first (the store's reason, or the server's issue).
+  const texts = error
+    ? [message.text ?? t(`chatbot.error.${error}`)]
+    : [
+        ...(invalid === undefined
+          ? []
+          : [(CHAT_ANSWER_REASONS as readonly string[]).includes(invalid) ? t(`chatbot.invalid.${invalid}`) : invalid]),
+        ...textsOf(message),
+        ...(live?.summary ? [t('chatbot.step.summary')] : []),
+        ...(message.task && textsOf(message).length === 0 ? [t('chatbot.task')] : []),
+        ...(message.followUp ? [t('chatbot.followUp')] : []),
+      ];
+  // One message, one bubble: its texts one per line, its links after them (links alone: one bubble).
+  const links = message.content?.links ?? [];
+  const bubbles = texts.length > 0 ? [texts.join('\n')] : links.length > 0 ? [''] : [];
+  const cardList = message.content?.cards;
+  const Renderer = cardList ? cards?.[cardList.kind] : undefined;
+  if (cardList && !Renderer) {
+    throw new Error(
+      `[ChatBot] no card renderer for kind "${cardList.kind}": give it in the host's "cards"`
+    );
+  }
+  // The group of a `search` answer (a brand) is a card of kind `group`, shown before the items.
+  const group = message.content?.group ?? null;
+  const GroupRenderer = group ? cards?.group : undefined;
+  if (group && !GroupRenderer) {
+    throw new Error(
+      `[ChatBot] no card renderer for kind "group": give it in the host's "cards"`
+    );
+  }
+
+  const actions = message.actions ?? [];
+  // Hidden once answered (the press is the visitor's bubble), unless its pencil brought them back.
+  const choices =
+    actions.length > 0 && (picked === undefined || reopened) ? (
+      <div style={repliesRowStyle}>
+        <ChatChoices
+          replies={actions.map((action, index) => ({
+            id: String(index),
+            label: action.title ?? action.name,
+            picked: index === picked,
+          }))}
+          title={texts[0] ?? speaker}
+          disabled={locked}
+          compact={compact}
+          onPick={(id) => {
+            const index = Number(id);
+            const action = actions[index];
+            if (!action) return;
+            onPicked?.();
+            choose({ kind: 'action', action, from: { messageId: message.id, index } }).catch(
+              reportChatbotError
+            );
+          }}
+        />
+      </div>
+    ) : null;
+
+  /** A press of the live part: errors are the store's own messages; a rejection is a bug, logged. */
+  const press = (choice: ChatPress) => {
+    choose(choice).catch(reportChatbotError);
   };
+  // The live replies, in one toolbar: the step's choices (unless the host draws the step), [Passer]
+  // on an optional step, [Envoyer] under the summary, the buttons on offer, [Annuler].
+  const StepRenderer = step ? steps?.[step.format ?? step.field] : undefined;
+  const replies: { reply: ChatReply; run: () => void }[] = [];
+  const add = (id: string, label: string, run: () => void, on?: boolean) =>
+    replies.push({ reply: { id, label, ...(on ? { picked: on } : {}) }, run });
+  if (step && !StepRenderer) {
+    if (step.kind === 'boolean') {
+      add('yes', t('chatbot.step.yes'), () => press({ kind: 'option', value: true }));
+      add('no', t('chatbot.step.no'), () => press({ kind: 'option', value: false }));
+    }
+    if (step.kind === 'enum') {
+      step.options?.forEach((option, index) =>
+        add(`option:${index}`, option.title, () => press({ kind: 'option', value: option.value }))
+      );
+    }
+    if (step.kind === 'multi') {
+      step.options?.forEach((option, index) => {
+        const on = toggled.some((value) => Object.is(value, option.value));
+        add(
+          `option:${index}`,
+          option.title,
+          () =>
+            setToggled(
+              on
+                ? toggled.filter((value) => !Object.is(value, option.value))
+                : [...toggled, option.value]
+            ),
+          on
+        );
+      });
+      add('confirm', t('chatbot.step.confirm'), () => press({ kind: 'option', value: toggled }));
+    }
+  }
+  if (step && !step.required) add('skip', t('chatbot.step.skip'), () => press({ kind: 'skip' }));
+  if (live?.summary) add('submit', t('chatbot.step.submit'), () => press({ kind: 'submit' }));
+  if (live?.cancel) add('cancel', t('chatbot.step.cancel'), cancel);
 
-  // A turn without outputs shows nothing. A menu pick shows as the reply's mark, not as a bubble.
-  if (outputs.length === 0 || message.choiceId !== undefined) return null;
-
-  return (
+  /** A text or number answer is edited in place; a choice (or a host's own step) reopens its step. */
+  const inPlace = (line: ChatSummaryLine) =>
+    (line.kind === 'text' || line.kind === 'number') && !steps?.[line.format ?? line.field];
+  const endEdit = () => {
+    setEditing(null);
+    onEditEnd?.();
+  };
+  // The summary's answers: the visitor's bubbles, each with its pencil.
+  const lines = live?.summary?.map((line, index) => (
     <article
-      style={layout.groupStart ? articleGroupStartStyle : articleGroupedStyle}
-      data-actor={message.actor}
+      key={line.field}
+      style={index === 0 ? articleGroupStartStyle : articleGroupedStyle}
+      data-actor="user"
     >
       <VisuallyHidden>
-        <h3>{speaker}</h3>
+        <h3>{t('chatbot.you')}</h3>
       </VisuallyHidden>
-      {outputs.map(renderOutput)}
-      {rating && lastText < 0 ? (
-        <div style={ratingAloneStyle}>
-          <RatingPair rating={rating} />
+      <Bubble
+        isUser
+        tail={index === 0}
+        text={`${line.title}: ${line.value}`}
+        time={time}
+        edit={pencil(() => {
+          if (inPlace(line)) setEditing(line.field);
+          else edit(line.field).catch(reportChatbotError);
+        })}
+        editor={
+          line.field === editing
+            ? {
+                value: line.value,
+                label: line.title,
+                maxLength: line.textMax,
+                locked,
+                onSave: (text) => {
+                  endEdit();
+                  // the answer resent as the step's: checked, then the summary again
+                  edit(line.field, text).catch(reportChatbotError);
+                },
+                onCancel: endEdit,
+              }
+            : undefined
+        }
+      />
+    </article>
+  ));
+
+  const shown = bubbles.length > 0 || cardList !== undefined || choices !== null;
+  if (!shown && !live) return null;
+
+  return (
+    <>
+      {shown ? (
+        <article
+          style={layout.groupStart ? articleGroupStartStyle : articleGroupedStyle}
+          data-actor={message.actor}
+        >
+          <VisuallyHidden>
+            <h3>{speaker}</h3>
+          </VisuallyHidden>
+          {bubbles.map((text, index) => (
+            <Bubble
+              key={index}
+              isUser={isUser}
+              tail={layout.groupStart && index === 0}
+              text={text}
+              links={links.length > 0 && index === bubbles.length - 1 ? links : undefined}
+              time={time}
+              ticks={isUser ? ticks : undefined}
+              edit={isUser && onEdit ? pencil(onEdit) : undefined}
+              rating={index === bubbles.length - 1 ? rating : undefined}
+            />
+          ))}
+          {cardList && Renderer ? (
+            <div style={cardRowStyle}>
+              {group && GroupRenderer ? (
+                <div style={cardItemStyle}>
+                  <GroupRenderer item={group.card} />
+                </div>
+              ) : null}
+              {cardList.items.slice(0, CHAT_CARDS_MAX).map((item, itemIndex) => (
+                <div key={itemIndex} style={cardItemStyle}>
+                  <Renderer item={item} />
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {choices}
+          {rating && bubbles.length === 0 ? (
+            <div style={ratingAloneStyle}>
+              <RatingPair rating={rating} />
+            </div>
+          ) : null}
+        </article>
+      ) : null}
+      {lines}
+      {step && StepRenderer ? (
+        <div style={liveRowStyle}>
+          <StepRenderer
+            step={step}
+            answer={(value) => press({ kind: 'option', value })}
+            disabled={locked}
+          />
         </div>
       ) : null}
-    </article>
+      {replies.length > 0 ? (
+        <div style={liveRowStyle}>
+          <ChatChoices
+            replies={replies.map((r) => r.reply)}
+            title={message.text ?? texts[0] ?? speaker}
+            disabled={locked}
+            compact={compact}
+            onPick={(id) => replies.find((r) => r.reply.id === id)?.run()}
+          />
+        </div>
+      ) : null}
+    </>
   );
 }

@@ -8,9 +8,10 @@
  * character counter shown once the text nears its limit. The typing bar's pill: fully rounded, no
  * border of its own, one focus ring on the pill, `trailing` controls outside it, WhatsApp-like.
  * Only the counter, the "filled" flag and the pill's focus live in React state; the value stays in
- * the DOM and is read at send time.
+ * the DOM and is read at send time. Its sizing (`fitHeight`, `MAX_HEIGHT`) also grows an answer
+ * edited in place inside its bubble (`ChatMessageView`).
  *
- * @version 0.4.0
+ * @version 0.5.0
  * @since 0.3.3
  * @author AMBROISE PARK Consulting
  */
@@ -26,7 +27,7 @@ import { useChatShell } from './shell';
 const COUNTER_FROM = 0.8;
 
 /** Five lines of text plus the field's block padding: past that the field scrolls. */
-const MAX_HEIGHT =
+export const MAX_HEIGHT =
   'calc(5 * var(--line-height) * var(--font-size-input) + 2 * var(--gap-sm))';
 
 /**
@@ -68,7 +69,7 @@ const pillFocusedStyle = {
  * Fits the textarea's height to its content (`maxHeight` caps it; past that it scrolls, and
  * only then shows a scrollbar).
  */
-function fitHeight(field: HTMLTextAreaElement) {
+export function fitHeight(field: HTMLTextAreaElement) {
   field.style.height = 'auto';
   const height = field.scrollHeight + field.offsetHeight - field.clientHeight;
   field.style.height = `${height}px`;

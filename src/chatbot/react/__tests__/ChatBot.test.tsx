@@ -1,1422 +1,725 @@
 // @vitest-environment happy-dom
 // packages/features/ai/src/chatbot/react/__tests__/ChatBot.test.tsx
-// The app's bot from its config: nothing without `ai.chatbot`; the release read through CRUD
-// (the visitor's audiences: only `public` without @donotdev/auth), the registered host checked
-// against the release's contract (fail loud: the real cause logged once, no bot, status error),
-// turns saved through the CRUD writes, the conversation owned by the bot's store (never per
-// mount: a remount reopens nothing; a guest's in the browser, every tab, cleared after 30 idle
-// minutes; a signed-in visitor's from the server, read once; the sign-in transition in order; a
-// sign-out; a conflict or another tab's turn reloads), the shared turn stash, and the SSOT hook
-// `useChatbot` (headless).
+// The widget on the store, against a fake transport of the `ai` function: the welcome, typed
+// routing, a writing flow up to [Envoyer], a server question (`input_required`), [Annuler], a
+// rating, History with its ratings, a browser capability shown as a button and run only by the
+// visitor's press, menus under their message with the press's pencil, delivery ticks, a failure
+// as the bot's bubble, the typing limit notice, and what the window offers while the bot works
+// (typing dots, no old buttons, every control off but close, the field keeping its focus;
+// [Envoyer] locked; a press after a failure reuses its key), a step shown only whole (owner rule
+// 2026-12-10), a step answered locally (never busy), a completed send (closed, one bubble with
+// « Anything else? »), and an answer edited in place, inside its bubble.
 
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
-import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AppConfigContext, DoNotDevError, ERROR_CODES, useOverlayStore } from '@donotdev/core';
+import { AppConfigContext, DoNotDevError, useOverlayStore } from '@donotdev/core';
 import type {
-  AIChatbotConfig,
-  AppConfig,
-  ChatbotAPI,
-  ChatConversationSummary,
-  ChatRelease,
-  ChatTurnRow,
+  CapabilityCall,
+  CapabilityCard,
+  CapabilityResult,
+  ListResult,
+  RouteResult,
 } from '@donotdev/core';
 
-import type { ChatHistoryTurn } from '../../history';
-
-const mem = vi.hoisted(() => ({
-  items: [] as unknown[],
-  error: null as Error | null,
-  queries: [] as unknown[],
-  /** A disabled query returns no row and is not loading (its CRUD key moved with the session). */
-  emptyWhenDisabled: false,
-  append: vi.fn(async (_batch: readonly unknown[], _userId: string | null) => {}),
-  handleError: vi.fn(),
-  /** The visitor (`useChatbotVisitor`): a guest unless a test signs in. */
-  visitor: { passes: () => false, userId: null as string | null, ready: true },
-  conversations: vi.fn(async (..._args: unknown[]): Promise<ChatConversationSummary[]> => []),
-  conversation: vi.fn(async (..._args: unknown[]): Promise<ChatHistoryTurn[]> => []),
-  claim: vi.fn(async (_conversationId: string) => ({ claimed: true })),
+const fake = vi.hoisted(() => ({
+  route: null as null | ((text: string) => RouteResult | Promise<RouteResult>),
+  call: null as null | ((name: string, body: CapabilityCall) => CapabilityResult | Promise<CapabilityResult>),
+  calls: [] as { name: string; body: CapabilityCall; key: string | undefined }[],
+  routes: [] as string[],
 }));
 
-// A public app: no @donotdev/auth (the bundler's empty module) → the visitor is `public`.
-vi.mock('@donotdev/auth', () => ({ useAuth: undefined }));
-vi.mock('@donotdev/crud', () => ({
-  useCrudList: (
-    _entity: unknown,
-    options: { queryOptions: { where?: { field: string; value: unknown }[] }; enabled?: boolean }
-  ) => {
-    mem.queries.push(options.queryOptions);
-    if (mem.emptyWhenDisabled && options.enabled === false) {
-      return { items: [], loading: false, error: null };
-    }
-    // Row-level security: only the audiences the visitor reaches.
-    const audiences = options.queryOptions.where?.find((clause) => clause.field === 'audience')
-      ?.value as string[] | undefined;
-    const items = audiences
-      ? mem.items.filter((item) => audiences.includes((item as { audience: string }).audience))
-      : mem.items;
-    return { items, loading: false, error: mem.error };
-  },
-  getCrudService: () => {
-    throw new Error('no CRUD service in this test');
-  },
+vi.mock('../../store/transport', () => ({
+  createCallableTransport: () => ({
+    list: async (r: { contextId: string | null }): Promise<ListResult> => listOf(r.contextId ?? 'ctx-1'),
+    route: async (r: { text: string }): Promise<RouteResult> => {
+      fake.routes.push(r.text);
+      return fake.route
+        ? fake.route(r.text)
+        : { outcome: 'clarify', text: 'Sorry?', actions: [], typing: true };
+    },
+    call: async (name: string, body: CapabilityCall, key?: string): Promise<CapabilityResult> => {
+      fake.calls.push({ name, body, key });
+      return fake.call
+        ? fake.call(name, body)
+        : { resultType: 'complete', structuredContent: {}, _meta: { seq: fake.calls.length + 10 } };
+    },
+  }),
 }));
-vi.mock('../../storage', async (original) => ({
-  ...(await original<typeof import('../../storage')>()),
-  appendChatTurns: mem.append,
-  readChatConversations: mem.conversations,
-  readChatConversation: mem.conversation,
-}));
-vi.mock('../../claim', () => ({ callChatClaim: mem.claim }));
-vi.mock('../visitor', () => ({ useChatbotVisitor: () => mem.visitor }));
-vi.mock('@donotdev/core', async (original) => ({
-  ...(await original<typeof import('@donotdev/core')>()),
-  handleError: mem.handleError,
+// A guest (no @donotdev/auth in this test).
+vi.mock('../visitor', () => ({ useChatbotUserId: () => null }));
+// Pacing has its own tests (helpers, store): here every message shows at once, `loading` while busy.
+vi.mock('../helpers', async (original) => ({
+  ...(await original<typeof import('../helpers')>()),
+  getPaceDelay: () => 0,
 }));
 
-import { createChatEngine } from '../../engine';
-import { renderChatOutputs, storedChatOutputs } from '../../history';
 import { registerChatbotHost, registerChatbotLauncher } from '../../host';
-import {
-  CHAT_GUEST_IDLE_MS,
-  CHATBOT_STORAGE_KEY,
-  CHATBOT_STORAGE_VERSION,
-  useChatbot,
-  useChatbotStore,
-} from '../../useChatbot';
-import { loadNewPage, resetChatbotStore } from './resetChatbotStore';
-// The bot's chunk, loaded by the mount on intent: imported first so its first load is not timed.
-import '../ChatBot';
+import { useChatbotStore } from '../../store/store';
 import { ChatBotMount } from '../../ChatBotMount';
 
-const release: ChatRelease = {
-  tenantId: 'probe',
-  version: 2,
-  audience: 'public',
-  language: 'en',
-  namespace: 'probeBot',
-  tree: {
-    version: 1,
-    welcome: { public: 'hi' },
-    nodes: {
-      hi: { kind: 'message', text: { key: 'hi' }, next: 'menu' },
-      menu: {
-        kind: 'menu',
-        choices: [{ id: 'cart', label: { key: 'cart' }, next: 'open' }],
-      },
-      open: { kind: 'action', action: 'openCart' },
+const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+
+const problem: CapabilityCard = {
+  name: 'problem',
+  title: 'Report a problem',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      text: { type: 'string', title: 'What happened?' },
+      kind: { type: 'string', title: 'Kind', oneOf: [{ const: 'damaged', title: 'Damaged' }, { const: 'missing', title: 'Missing' }] },
+      note: { type: 'string', title: 'Note' },
     },
+    required: ['text', 'kind'],
   },
-  messages: { hi: 'Hello', cart: 'Cart' },
-  contract: {
-    facts: [{ name: 'proStatus', type: 'string' }],
-    params: [],
-    actions: [{ name: 'openCart' }],
-    lookups: [],
-    cards: [],
-  },
+  annotations: WRITE,
+  fill: { text: 'message' },
+  doneText: 'Received',
+};
+const orders: CapabilityCard = {
+  name: 'orders',
+  title: 'My orders',
+  inputSchema: { type: 'object', properties: {} },
+  annotations: READ,
+  fill: {},
+};
+const openCart: CapabilityCard = {
+  name: 'openCart',
+  title: 'Open the cart',
+  inputSchema: { type: 'object', properties: {} },
+  annotations: READ,
+  fill: {},
+  browser: true,
+};
+const history: CapabilityCard = {
+  name: 'history',
+  title: 'My conversations',
+  inputSchema: { type: 'object', properties: {} },
+  annotations: READ,
+  fill: {},
+};
+const rate: CapabilityCard = {
+  name: 'rate',
+  title: 'Rate the answer',
+  inputSchema: { type: 'object', properties: { seq: { type: 'integer' }, value: { type: 'string' } }, required: ['seq'] },
+  annotations: WRITE,
+  fill: {},
 };
 
-/** A stored row as the CRUD list returns it. */
-const row = { id: 'r1', status: 'available', ...release };
-
-/** Another version (a tenant is registered once per version): a menu whose reply keeps the window open. */
-const menuRow = {
-  ...row,
-  version: 3,
-  tree: {
-    version: 1,
-    welcome: { public: 'menu' },
-    nodes: {
-      menu: {
-        kind: 'menu',
-        text: { key: 'hi' },
-        choices: [{ id: 'a', label: { key: 'cart' }, next: 'bye' }],
-      },
-      bye: { kind: 'message', text: { key: 'hi' } },
-    },
-  },
-};
-
-/** Stored turns of `menuRow`'s tree: the menu, the pick, the answer. */
-const storedTurns = (conversationId: string): ChatHistoryTurn[] => {
-  const at = new Date(Date.now() - 60_000).toISOString();
-  return [
-    {
-      conversationId,
-      seq: 1,
-      at,
-      actor: 'bot',
-      nodeId: 'menu',
-      outputs: [
-        { type: 'text', text: { key: 'hi' } },
-        { type: 'choices', nodeId: 'menu', choices: [{ id: 'a', label: { key: 'cart' } }] },
-      ],
-    },
-    {
-      conversationId,
-      seq: 2,
-      at,
-      actor: 'user',
-      nodeId: 'menu',
-      input: { choiceId: 'a' },
-      outputs: [{ type: 'text', text: { key: 'cart' } }],
-    },
-    {
-      conversationId,
-      seq: 3,
-      at,
-      actor: 'bot',
-      nodeId: 'bye',
-      outputs: [{ type: 'text', text: { key: 'hi' } }],
-    },
-  ];
-};
-
-/** A summary of the visitor's conversation `conversationId`, last served to `audience`. */
-const summary = (
-  conversationId: string,
-  audience: ChatConversationSummary['audience'] = 'public'
-): ChatConversationSummary => ({
-  conversationId,
-  startedAt: '2026-12-07T09:00:00.000Z',
-  lastAt: '2026-12-07T09:01:00.000Z',
-  audience,
-  opening: { type: 'text', text: { key: 'cart' } },
-});
-
-const conversationId = () => useChatbotStore.getState().conversation?.conversationId;
-/** The guest's copy in the store, and as `localStorage` holds it (every tab reads it). */
-const guestCopy = () => useChatbotStore.getState().guest.probe;
-const storedGuest = () => {
-  const raw = window.localStorage.getItem(CHATBOT_STORAGE_KEY);
-  return raw === null
-    ? undefined
-    : (
-        JSON.parse(raw) as {
-          state: { guest: Record<string, { snapshot: { conversationId: string } }> };
-        }
-      ).state.guest.probe;
-};
-const sentTurns = () => mem.append.mock.calls.flatMap((call) => [...call[0]] as ChatTurnRow[]);
-
-const LAUNCHER = '[aria-label="l"]';
-const implementingHost = () => ({
-  ready: true,
-  facts: { proStatus: 'none' },
-  actions: { openCart: () => {} },
-});
-
-function withBot(children: ReactNode, chatbot?: AIChatbotConfig) {
-  const config: AppConfig = chatbot ? { ai: { chatbot } } : {};
-  return <AppConfigContext.Provider value={config}>{children}</AppConfigContext.Provider>;
+function listOf(contextId: string): ListResult {
+  return {
+    contextId,
+    capabilities: [problem, orders, openCart, history, rate],
+    welcome: { text: 'Hello', actions: [{ name: 'problem' }, { name: 'openCart' }] },
+    typing: true,
+    settings: { invalidAnswerLimit: 3, textMax: 300, historyItemsMax: 3, historyTextMax: 100, formats: {} },
+  };
 }
 
-/** Reads one API key into `seen` on every render. */
-function Probe<K extends keyof ChatbotAPI>({
-  name,
-  seen,
-}: {
-  name: K;
-  seen: { value?: ChatbotAPI[K] };
-}) {
-  seen.value = useChatbot(name);
-  return null;
-}
+const openCartHandler = vi.fn();
 
-const settle = (ms = 50) =>
-  act(async () => {
-    await new Promise((r) => setTimeout(r, ms));
+const withBot = (children: React.ReactNode) => (
+  <AppConfigContext.Provider value={{ ai: { chatbot: { bot: 'shop' } } }}>{children}</AppConfigContext.Provider>
+);
+
+/** The panel's buttons with this text (replies, chips). */
+const buttons = (text: string) =>
+  [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] button')].filter(
+    (b) => b.textContent === text
+  );
+const press = async (text: string) => {
+  await waitFor(() => expect(buttons(text)).toHaveLength(1));
+  await act(async () => {
+    fireEvent.click(buttons(text)[0]!);
+    await new Promise((r) => setTimeout(r, 20));
   });
+};
+const logText = () => document.querySelector('[role=log]')?.textContent ?? '';
+const type = async (text: string) => {
+  const field = document.querySelector<HTMLTextAreaElement>('[role=dialog] textarea');
+  await waitFor(() => expect(field?.disabled).toBe(false));
+  await act(async () => {
+    fireEvent.change(field!, { target: { value: text } });
+    field!.value = text;
+    fireEvent.keyDown(field!, { key: 'Enter' });
+    await new Promise((r) => setTimeout(r, 20));
+  });
+};
+
+/** The bot mounted, its panel open on the welcome. */
+async function openBot() {
+  const view = render(withBot(<ChatBotMount />));
+  await waitFor(() => expect(logText()).toContain('Hello'), { timeout: 5000 });
+  return view;
+}
 
 beforeEach(() => {
-  // The launcher is in the page; the bot's chunk loads at once here (no tap in these tests).
-  registerChatbotLauncher({ label: { key: 'l' }, avatar: () => null, preloadAfterMs: 0 });
-  mem.items = [row];
-  mem.error = null;
-  mem.queries = [];
-  mem.emptyWhenDisabled = false;
-  mem.append.mockClear();
-  mem.handleError.mockClear();
-  mem.visitor = { passes: () => false, userId: null, ready: true };
-  mem.conversations.mockReset();
-  mem.conversations.mockImplementation(async () => []);
-  mem.conversation.mockReset();
-  mem.conversation.mockImplementation(async () => []);
-  mem.claim.mockReset();
-  mem.claim.mockImplementation(async () => ({ claimed: true }));
+  registerChatbotLauncher({ label: 'l', avatar: () => null, preloadAfterMs: 0 });
+  registerChatbotHost(() => ({
+    browser: { openCart: openCartHandler },
+    widget: { defaultOpen: true },
+  }));
+  fake.route = null;
+  fake.call = null;
+  fake.calls = [];
+  fake.routes = [];
+  openCartHandler.mockClear();
+  window.localStorage.clear();
+  useChatbotStore.setState(useChatbotStore.getInitialState(), true);
 });
 
-afterEach(async () => {
-  act(() => useOverlayStore.getState().closeAll());
-  // The bot's state is the store's, not the mount's: each test starts from an empty store (and
-  // no bot left mounted by a failed test).
+afterEach(() => {
+  // a docked panel survives navigation (`closeAll`): closed here so each test opens its own
+  act(() => useOverlayStore.getState().closeChat());
   cleanup();
-  await act(() => resetChatbotStore());
   window.sessionStorage.clear();
-  vi.restoreAllMocks();
 });
 
-describe('ChatBot (the app bot from its config)', () => {
-  it('renders nothing and reads nothing without ai.chatbot, or with ui none', async () => {
-    registerChatbotHost(implementingHost);
-    const status: { value?: ChatbotAPI['status'] } = {};
-    const view = render(
-      withBot(
-        <>
-          <ChatBotMount />
-          <Probe name="status" seen={status} />
-        </>
-      )
-    );
-    await settle();
-    expect(document.querySelector(LAUNCHER)).toBeNull();
-    expect(mem.queries).toEqual([]);
-    expect(status.value).toBe('degraded');
-    view.rerender(withBot(<ChatBotMount />, { bot: 'probe', ui: 'none' }));
-    await settle();
-    expect(document.querySelector(LAUNCHER)).toBeNull();
-    expect(mem.queries).toEqual([]);
-    view.unmount();
+describe('ChatBot widget on the store', () => {
+  it('welcome: the bot\'s first message in the transcript, its buttons under it, titled from the list', async () => {
+    await openBot();
+    expect(logText()).toContain('Hello');
+    // one layout (W8): the welcome is a bubble like any bot message
+    expect(document.querySelector('[role=log] article[data-actor=bot]')?.textContent).toContain('Hello');
+    expect(buttons('Report a problem')).toHaveLength(1);
+    expect(buttons('Open the cart')).toHaveLength(1);
+    expect(document.querySelector('header button[aria-label="chatbot.history.open"]')).not.toBeNull();
   });
 
-  it('reads the `public` release (no auth) and renders the launcher', async () => {
-    registerChatbotHost(implementingHost);
-    const status: { value?: ChatbotAPI['status'] } = {};
-    const view = render(
-      withBot(
-        <>
-          <ChatBotMount />
-          <Probe name="status" seen={status} />
-        </>,
-        { bot: 'probe', contract: release.contract }
-      )
-    );
-    await settle();
-    expect(document.querySelector(LAUNCHER)).not.toBeNull();
-    expect(status.value).toBe('ready');
-    expect(mem.queries[0]).toEqual({
-      where: [
-        { field: 'tenantId', operator: '==', value: 'probe' },
-        { field: 'language', operator: '==', value: expect.any(String) },
-        { field: 'audience', operator: 'in', value: ['public'] },
-      ],
-      orderBy: [{ field: 'version', direction: 'desc' }],
-      limit: 4,
-    });
-    expect(mem.handleError).not.toHaveBeenCalled();
-    view.unmount();
-  });
-
-  it('keeps the release it read once its query is disabled, even when that query comes back empty (regression 2026-12-03)', async () => {
-    registerChatbotHost(implementingHost);
-    mem.emptyWhenDisabled = true;
-    const status: { value?: ChatbotAPI['status'] } = {};
-    const view = render(
-      withBot(
-        <>
-          <ChatBotMount />
-          <Probe name="status" seen={status} />
-        </>,
-        { bot: 'probe', contract: release.contract }
-      )
-    );
-    await settle();
-    await settle();
-    expect(document.querySelector(LAUNCHER)).not.toBeNull();
-    expect(status.value).toBe('ready');
-    expect(mem.handleError).not.toHaveBeenCalled();
-    view.unmount();
-  });
-
-  it('a host missing a contract name (or none registered): no bot, the cause logged once, status error', async () => {
-    registerChatbotHost(() => ({ ready: true }));
-    const status: { value?: ChatbotAPI['status'] } = {};
-    const view = render(
-      withBot(
-        <>
-          <ChatBotMount />
-          <Probe name="status" seen={status} />
-        </>,
-        { bot: 'probe' }
-      )
-    );
-    await settle();
-    view.rerender(
-      withBot(
-        <>
-          <ChatBotMount />
-          <Probe name="status" seen={status} />
-        </>,
-        { bot: 'probe' }
-      )
-    );
-    await settle();
-    expect(document.querySelector(LAUNCHER)).toBeNull();
-    expect(mem.handleError).toHaveBeenCalledTimes(1);
-    expect(String(mem.handleError.mock.calls[0]?.[0])).toMatch(
-      /facts: proStatus, actions: openCart/
-    );
-    expect(status.value).toBe('error');
-    view.unmount();
-  });
-
-  it('waits while the host is not ready (the launcher at rest, the bot not running, nothing logged)', async () => {
-    registerChatbotHost(() => ({ ...implementingHost(), ready: false }));
-    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await settle();
-    expect(document.querySelector(LAUNCHER)).not.toBeNull();
-    expect(useChatbotStore.getState().engine).toBeNull();
-    expect(mem.handleError).not.toHaveBeenCalled();
-    view.unmount();
-  });
-
-  it('no release, or a failed read: no bot, the real cause logged once', async () => {
-    registerChatbotHost(implementingHost);
-    mem.items = [];
-    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await settle();
-    expect(document.querySelector(LAUNCHER)).toBeNull();
-    expect(String(mem.handleError.mock.calls[0]?.[0])).toMatch(/no published release/);
-    view.unmount();
-
-    mem.handleError.mockClear();
-    // The CRUD layer's error keeps the backend's message in details.originalMessage.
-    mem.error = new DoNotDevError('Request failed.', ERROR_CODES.PERMISSION_DENIED, {
-      details: { originalMessage: 'permission denied for table chatbot_releases' },
-    });
-    const failed = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await settle();
-    failed.rerender(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await settle();
-    expect(mem.handleError).toHaveBeenCalledTimes(1);
-    const logged = mem.handleError.mock.calls[0]?.[0] as DoNotDevError;
-    expect(logged).toBe(mem.error);
-    expect(logged.details?.originalMessage).toBe('permission denied for table chatbot_releases');
-    failed.unmount();
-  });
-
-  it('saves the turns through the CRUD writes, with version, audience, page, language, entry and device', async () => {
+  /** Mounts the widget with a teaser, waits for its bubble and clicks it: the panel opens on the hint. */
+  async function openFromTeaser(actions?: { name: string; title?: string }[]) {
     registerChatbotHost(() => ({
-      ...implementingHost(),
-      widget: { defaultOpen: true },
+      browser: { openCart: openCartHandler },
+      widget: { teaser: { text: 'shop:hint', delayMs: 0, ...(actions ? { actions } : {}) } },
     }));
-    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await settle(300);
-    act(() => {
-      window.dispatchEvent(new Event('pagehide'));
+    render(withBot(<ChatBotMount />));
+    const hint = () =>
+      [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes('hint'));
+    await waitFor(() => expect(hint()).toBeDefined(), { timeout: 3000 });
+    await act(async () => {
+      fireEvent.click(hint()!);
+      await new Promise((r) => setTimeout(r, 20));
     });
-    await settle();
-    const rows = mem.append.mock.calls.flatMap((call) => [...call[0]]);
-    expect(rows.length).toBeGreaterThan(0);
-    expect(rows[0]).toMatchObject({
-      tenantId: 'probe',
-      treeVersion: 2,
-      seq: 1,
-      page: window.location.pathname,
-      audience: 'public',
-      entry: 'link',
-      device: 'desktop',
-    });
-    view.unmount();
+    await waitFor(() => expect(useChatbotStore.getState().status).toBe('ready'), { timeout: 5000 });
+  }
+
+  it("the hint on screen when the panel opens is the bot's only opening: no welcome (W8)", async () => {
+    await openFromTeaser();
+    const bots = [...document.querySelectorAll('[role=log] article[data-actor=bot]')].map((a) => a.textContent ?? '');
+    expect(bots).toHaveLength(1);
+    expect(bots[0]).toContain('hint');
+    expect(logText()).not.toContain('Hello');
+    // stored as shown, no server turn
+    expect(useChatbotStore.getState().messages).toHaveLength(1);
+    expect(useChatbotStore.getState().messages[0]).toMatchObject({ actor: 'bot', hint: true });
+    expect(useChatbotStore.getState().messages[0]?.seq).toBeUndefined();
   });
 
-  it('a failed turn save is logged once per attempt with its code and the database message, never toasted', async () => {
-    registerChatbotHost(() => ({
-      ...implementingHost(),
-      widget: { defaultOpen: true },
-    }));
-    mem.append.mockRejectedValue(
-      new DoNotDevError('Request failed.', ERROR_CODES.PERMISSION_DENIED, {
-        details: {
-          originalMessage: 'new row violates row-level security policy for table "chatbot_turns"',
-        },
+  it("the teaser's buttons show under the hint, their titles translated, an untitled one the capability's", async () => {
+    await openFromTeaser([{ name: 'orders', title: 'shop:chat.orders' }, { name: 'problem' }]);
+    await waitFor(() => expect(useChatbotStore.getState().messages[0]?.actions).toBeDefined());
+    // the key went through `t` (the test's `t` only drops the namespace, or returns the key)
+    const [orders, problem] = useChatbotStore.getState().messages[0]?.actions ?? [];
+    expect(orders?.title).toMatch(/chat\.orders$/);
+    expect(orders?.title).not.toBe(undefined);
+    expect(problem).toMatchObject({ name: 'problem', title: 'Report a problem' });
+    expect(buttons(orders!.title!)).toHaveLength(1);
+    expect(buttons('Report a problem')).toHaveLength(1);
+    expect(logText()).not.toContain('Hello');
+  });
+
+  it('typed text is routed: a read-only capability is called and its answer shown', async () => {
+    fake.route = () => ({ outcome: 'capability', name: 'orders', confidence: 0.9 });
+    fake.call = () => ({ resultType: 'complete', structuredContent: { text: 'Your order shipped' }, _meta: { seq: 2 } });
+    await openBot();
+    await type('where is my order');
+    expect(fake.routes).toEqual(['where is my order']);
+    await waitFor(() => expect(logText()).toContain('Your order shipped'));
+    expect(fake.calls.map((c) => c.name)).toEqual(['orders']);
+  });
+
+  it('a writing flow: steps as the bot question with reply pills, the summary with its pencils, then [Envoyer]', async () => {
+    fake.route = () => ({ outcome: 'capability', name: 'problem', confidence: 0.9 });
+    fake.call = () => ({ resultType: 'complete', structuredContent: {}, _meta: { seq: 3 } });
+    await openBot();
+    await type('my parcel is damaged');
+    // The first open step (text was filled from the message): its question and options.
+    await waitFor(() => expect(logText()).toContain('Kind'));
+    expect(buttons('chatbot.step.cancel')).toHaveLength(1);
+    // Required fields only are asked up front (an optional one comes with `input_required`).
+    await press('Damaged');
+    await waitFor(() => expect(logText()).toContain('chatbot.step.summary'));
+    expect(logText()).toContain('What happened?: my parcel is damaged');
+    expect(logText()).toContain('Kind: Damaged');
+    expect(document.querySelectorAll('[role=log] button[aria-label="chatbot.changeAnswer"]').length).toBe(2);
+    // Nothing is sent before [Envoyer].
+    expect(fake.calls).toEqual([]);
+    await press('chatbot.step.submit');
+    await waitFor(() => expect(logText()).toContain('Received'));
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0]).toMatchObject({
+      name: 'problem',
+      body: { arguments: { text: 'my parcel is damaged', kind: 'damaged' } },
+    });
+    expect(fake.calls[0]!.key).toEqual(expect.any(String));
+  });
+
+  it('input_required: the server question becomes the next steps, answered by the same pills and [Passer]', async () => {
+    fake.route = () => ({ outcome: 'capability', name: 'orders', confidence: 0.9 });
+    fake.call = (_name, body) =>
+      body.arguments.order === undefined
+        ? {
+            resultType: 'input_required',
+            inputRequests: {
+              order: {
+                method: 'elicitation/create',
+                params: {
+                  mode: 'form',
+                  message: 'Which order?',
+                  requestedSchema: {
+                    type: 'object',
+                    properties: {
+                      order: { type: 'string', title: 'Order', oneOf: [{ const: 'A1', title: 'Order A1' }] },
+                      note: { type: 'string', title: 'Note' },
+                    },
+                    required: ['order'],
+                  },
+                },
+              },
+            },
+          }
+        : { resultType: 'complete', structuredContent: { text: 'A1 shipped' } };
+    await openBot();
+    await type('my order');
+    await waitFor(() => expect(logText()).toContain('Which order?'));
+    await press('Order A1');
+    // An optional field: [Passer].
+    await waitFor(() => expect(logText()).toContain('Note'));
+    await press('chatbot.step.skip');
+    await waitFor(() => expect(logText()).toContain('A1 shipped'));
+    expect(fake.calls.at(-1)?.body.arguments).toEqual({ order: 'A1' });
+  });
+
+  it('[Annuler] leaves the flow: no call, the welcome buttons back', async () => {
+    fake.route = () => ({ outcome: 'capability', name: 'problem', confidence: 0.9 });
+    await openBot();
+    await type('my parcel is damaged');
+    await waitFor(() => expect(logText()).toContain('Kind'));
+    await press('chatbot.step.cancel');
+    await waitFor(() => expect(buttons('Damaged')).toHaveLength(0));
+    expect(useChatbotStore.getState().flow).toBeNull();
+    expect(fake.calls).toEqual([]);
+  });
+
+  it("a numbered answer is rated through the `rate` capability (its seq)", async () => {
+    fake.route = () => ({ outcome: 'capability', name: 'orders', confidence: 0.9 });
+    fake.call = (name) =>
+      name === 'rate'
+        ? { resultType: 'complete', structuredContent: {} }
+        : { resultType: 'complete', structuredContent: { text: 'Your order shipped' }, _meta: { seq: 7 } };
+    await openBot();
+    await type('where is my order');
+    await waitFor(() => expect(logText()).toContain('Your order shipped'));
+    const up = () => document.querySelector<HTMLButtonElement>('[role=log] button[aria-label="chatbot.rating.up"]');
+    await waitFor(() => expect(up()).not.toBeNull());
+    await act(async () => {
+      fireEvent.click(up()!);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(fake.calls.at(-1)).toMatchObject({ name: 'rate', body: { arguments: { seq: 7, value: 'up' } } });
+    await waitFor(() => expect(up()?.getAttribute('aria-pressed')).toBe('true'));
+  });
+
+  it('History lists past conversations through the `history` capability and opens one read-only, with its ratings', async () => {
+    fake.call = (name) =>
+      name === 'history'
+        ? {
+            resultType: 'complete',
+            structuredContent: {
+              conversations: [
+                {
+                  contextId: 'old',
+                  startedAt: '2026-12-01T10:00:00.000Z',
+                  lastAt: '2026-12-01T10:01:00.000Z',
+                  messages: [
+                    { at: '2026-12-01T10:00:00.000Z', seq: 1, text: 'Where is my parcel', reply: 'It shipped', rating: 'down' },
+                  ],
+                },
+              ],
+            },
+          }
+        : { resultType: 'complete', structuredContent: { rated: true } };
+    await openBot();
+    await act(async () => {
+      fireEvent.click(document.querySelector('header button[aria-label="chatbot.history.open"]')!);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(logText()).toContain('Where is my parcel'));
+    expect(fake.calls.map((c) => c.name)).toEqual(['history']);
+    const row = [...document.querySelectorAll<HTMLButtonElement>('[role=log] li button')][0]!;
+    await act(async () => {
+      fireEvent.click(row);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(logText()).toContain('It shipped');
+    expect(document.querySelector<HTMLTextAreaElement>('[role=dialog] textarea')?.disabled).toBe(true);
+    // the visitor's rating shows, and changes in that past conversation's context
+    const thumb = (v: string) => document.querySelector<HTMLButtonElement>(`[role=log] button[aria-label="chatbot.rating.${v}"]`);
+    expect(thumb('down')?.getAttribute('aria-pressed')).toBe('true');
+    await act(async () => {
+      fireEvent.click(thumb('up')!);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(fake.calls.at(-1)).toMatchObject({
+      name: 'rate',
+      body: { contextId: 'ctx-1', arguments: { seq: 1, value: 'up', contextId: 'old' } },
+    });
+    await waitFor(() => expect(thumb('up')?.getAttribute('aria-pressed')).toBe('true'));
+    expect(thumb('down')?.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('a browser capability reached by typed text is only a button: the press runs it, typing never does', async () => {
+    fake.route = () => ({ outcome: 'capability', name: 'openCart', confidence: 0.95 });
+    await openBot();
+    await type('open my cart');
+    // the welcome's buttons stay under it (unanswered), the bot's answer offers the button
+    await waitFor(() => expect(buttons('Open the cart')).toHaveLength(2));
+    expect(openCartHandler).not.toHaveBeenCalled();
+    expect(fake.calls).toEqual([]);
+    await act(async () => {
+      fireEvent.click(buttons('Open the cart')[1]!);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(openCartHandler).toHaveBeenCalledOnce();
+    expect(fake.calls).toEqual([]);
+  });
+
+  it("a menu's buttons sit under its message until pressed; the press's pencil brings them back", async () => {
+    const reopen = async () => {
+      act(() => useOverlayStore.getState().openChat());
+      await waitFor(() => expect(logText()).toContain('Hello'));
+    };
+    await openBot();
+    await press('Open the cart');
+    expect(openCartHandler).toHaveBeenCalledOnce();
+    // the chat action closed the panel (the cart takes the visitor)
+    await reopen();
+    // answered: the buttons hide, the press is the visitor's bubble with its pencil
+    expect(buttons('Report a problem')).toHaveLength(0);
+    const bubbles = [...document.querySelectorAll('[role=log] article[data-actor=user]')];
+    expect(bubbles.map((b) => b.textContent)).toEqual([expect.stringContaining('Open the cart')]);
+    const pencil = () =>
+      document.querySelector<HTMLButtonElement>('[role=log] article[data-actor=user] button[aria-label="chatbot.changeAnswer"]');
+    expect(pencil()).not.toBeNull();
+    await act(async () => {
+      fireEvent.click(pencil()!);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(buttons('Report a problem')).toHaveLength(1);
+    // the press shows as picked (its mark is spoken too)
+    expect(buttons('Open the cartchatbot.picked')).toHaveLength(1);
+    // pressed again: hidden again, its latest press carries the pencil
+    await press('Open the cartchatbot.picked');
+    expect(openCartHandler).toHaveBeenCalledTimes(2);
+    await reopen();
+    expect(buttons('Report a problem')).toHaveLength(0);
+    expect(document.querySelectorAll('[role=log] button[aria-label="chatbot.changeAnswer"]')).toHaveLength(1);
+  });
+
+  it('ticks: the clock while sending, one tick once the server logged it (seq), two once answered', async () => {
+    let routed!: (r: RouteResult) => void;
+    let answered!: (r: CapabilityResult) => void;
+    fake.route = () => new Promise((resolve) => (routed = resolve));
+    fake.call = () => new Promise((resolve) => (answered = resolve));
+    await openBot();
+    await type('where is my order');
+    const ticks = () => document.querySelector('[role=log] article[data-actor=user]')?.textContent ?? '';
+    await waitFor(() => expect(ticks()).toContain('chatbot.ticks.pending'));
+    await act(async () => {
+      routed({ outcome: 'capability', name: 'orders', confidence: 0.9, _meta: { seq: 4 } });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(ticks()).toContain('chatbot.ticks.saved'));
+    await act(async () => {
+      answered({ resultType: 'complete', structuredContent: { text: 'Your order shipped' }, _meta: { seq: 5 } });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(ticks()).toContain('chatbot.ticks.answered'));
+  });
+
+  it('typed text: the visitor\'s message at once, the typing dots while the bot works, no old buttons offered or pressable', async () => {
+    let routed!: (r: RouteResult) => void;
+    fake.route = () => new Promise((resolve) => (routed = resolve));
+    await openBot();
+    await type('hello there');
+    expect(useChatbotStore.getState().busy).toBe(true);
+    expect(document.querySelector('[role=log] article[data-actor=user]')?.textContent).toContain('hello there');
+    expect(document.querySelector('[role=log] [aria-label="chatbot.status.typing"]')).not.toBeNull();
+    // no buttons pop in under the visitor's message
+    expect(buttons('My orders')).toHaveLength(0);
+    // the welcome's unanswered buttons stay (D5), locked
+    const welcome = [...buttons('Report a problem'), ...buttons('Open the cart')];
+    expect(welcome).toHaveLength(2);
+    expect(welcome.every((b) => b.disabled)).toBe(true);
+    await act(async () => {
+      routed({ outcome: 'clarify', text: 'Sorry?', actions: [{ name: 'orders' }], typing: true });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(useChatbotStore.getState().busy).toBe(false);
+    expect(document.querySelector('[role=log] [aria-label="chatbot.status.typing"]')).toBeNull();
+    // the « not understood » reply's own buttons (the server's scope), titled and pressable
+    expect(buttons('My orders')).toHaveLength(1);
+    expect(buttons('My orders')[0]!.disabled).toBe(false);
+  });
+
+  it('[Envoyer] is locked while its call runs; a press after a failure resends with the same key', async () => {
+    fake.route = () => ({ outcome: 'capability', name: 'problem', confidence: 0.9 });
+    let failed!: (error: unknown) => void;
+    fake.call = () => new Promise((_, reject) => (failed = reject));
+    await openBot();
+    await type('my parcel is damaged');
+    await press('Damaged');
+    await press('chatbot.step.submit');
+    expect(useChatbotStore.getState().busy).toBe(true);
+    expect(buttons('chatbot.step.submit')[0]?.disabled).toBe(true);
+    await act(async () => {
+      failed(new DoNotDevError('refused', 'unknown', { details: { serverCode: 'internal' } }));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(buttons('chatbot.step.submit')[0]?.disabled).toBe(false));
+    fake.call = () => ({ resultType: 'complete', structuredContent: {}, _meta: { seq: 3 } });
+    await press('chatbot.step.submit');
+    await waitFor(() => expect(logText()).toContain('Received'));
+    expect(fake.calls).toHaveLength(2);
+    expect(fake.calls[1]!.key).toBe(fake.calls[0]!.key);
+  });
+
+  it("a failure is the bot's bubble with its text, never an alert", async () => {
+    // no server answered (the callable provider's error without `serverCode`)
+    fake.route = () => Promise.reject(new DoNotDevError('offline', 'unavailable'));
+    await openBot();
+    await type('hello');
+    await waitFor(() =>
+      expect(document.querySelectorAll('[role=log] article[data-actor=bot]')[1]?.textContent).toContain(
+        'chatbot.error.network'
+      )
+    );
+    expect(document.querySelector('[role=dialog] [role=alert]')).toBeNull();
+  });
+
+  it('while a call runs every control is off but close; the typing field stays enabled and keeps its focus', async () => {
+    let answered!: (r: CapabilityResult) => void;
+    fake.route = () => ({ outcome: 'capability', name: 'orders', confidence: 0.9, _meta: { seq: 1 } });
+    fake.call = () =>
+      fake.calls.length === 1
+        ? { resultType: 'complete', structuredContent: { text: 'First' }, _meta: { seq: 2 } }
+        : new Promise((resolve) => (answered = resolve));
+    await openBot();
+    await type('my order');
+    await waitFor(() => expect(logText()).toContain('First'));
+    const field = document.querySelector<HTMLTextAreaElement>('[role=dialog] textarea')!;
+    act(() => field.focus());
+    await type('again');
+    await waitFor(() => expect(useChatbotStore.getState().busy).toBe(true));
+    // the log: the welcome's unanswered buttons, the thumbs, all off
+    const log = [...document.querySelectorAll<HTMLButtonElement>('[role=log] button')];
+    expect(log.map((b) => b.getAttribute('aria-label') ?? b.textContent)).toEqual(
+      expect.arrayContaining(['Report a problem', 'chatbot.rating.up'])
+    );
+    expect(log.every((b) => b.disabled)).toBe(true);
+    // the header: close only
+    const header = [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] header button')];
+    expect(header.filter((b) => !b.disabled).map((b) => b.getAttribute('aria-label'))).toEqual(['chatbot.close']);
+    // sending waits (no dictation here: the mic would stay as ever); the field keeps its focus
+    const round = [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] button')].find((b) =>
+      ['chatbot.send', 'chatbot.dictation.start'].includes(b.getAttribute('aria-label') ?? '')
+    );
+    expect(round?.disabled).toBe(true);
+    expect(field.disabled).toBe(false);
+    expect(document.activeElement).toBe(field);
+    await act(async () => {
+      answered({ resultType: 'complete', structuredContent: { text: 'Second' }, _meta: { seq: 4 } });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(logText()).toContain('Second'));
+    expect(document.activeElement).toBe(field);
+    expect(document.querySelector<HTMLButtonElement>('[role=log] button[aria-label="chatbot.rating.up"]')?.disabled).toBe(false);
+  });
+
+  it('a step shows only whole: the typing dots alone, then its question with its buttons in one paint', async () => {
+    let routed!: (r: RouteResult) => void;
+    fake.route = () => new Promise((resolve) => (routed = resolve));
+    await openBot();
+    const log = document.querySelector('[role=log]')!;
+    const dots = () => log.querySelector('[aria-label="chatbot.status.typing"]');
+    const frames: { question: boolean; options: boolean; cancel: boolean; dots: boolean }[] = [];
+    const observer = new MutationObserver(() =>
+      frames.push({
+        question: logText().includes('Kind'),
+        options: buttons('Damaged').length === 1,
+        cancel: buttons('chatbot.step.cancel').length === 1,
+        dots: dots() !== null,
       })
     );
-    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await settle(300);
-    act(() => {
-      window.dispatchEvent(new Event('pagehide'));
-    });
-    await settle();
-    const logged = mem.handleError.mock.calls.map((call) => call[0] as DoNotDevError);
-    expect(logged.length).toBeGreaterThan(0);
-    expect(logged[0]?.message).toBe('Chatbot "probe": saving the conversation failed');
-    expect(logged[0]?.code).toBe(ERROR_CODES.PERMISSION_DENIED);
-    expect(logged[0]?.details?.originalMessage).toMatch(/row-level security/);
-    expect(mem.handleError.mock.calls[0]?.[1]).toMatchObject({ showNotification: false });
-    mem.append.mockReset();
-    mem.append.mockImplementation(async () => {});
-    view.unmount();
-  });
-
-  it('« New conversation » saves the queued turns first (kept), then a new conversation starts', async () => {
-    registerChatbotHost(() => ({
-      ...implementingHost(),
-      widget: { defaultOpen: true },
-    }));
-    mem.items = [menuRow];
-    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    const reply = () =>
-      [...document.querySelectorAll<HTMLButtonElement>('[role=log] button')].find(
-        (b) => b.textContent === 'Cart'
-      );
-    await waitFor(() => expect(reply()).toBeDefined(), { timeout: 5000 });
+    observer.observe(log, { childList: true, subtree: true, characterData: true });
+    await type('my parcel is damaged');
+    expect(dots()).not.toBeNull();
+    expect(logText()).not.toContain('Kind');
     await act(async () => {
-      fireEvent.click(reply()!);
-      await new Promise((r) => setTimeout(r, 100));
-    });
-    const picked = () => sentTurns().some((turn) => turn.input?.choiceId === 'a');
-    // Within the queue's quiet time (2 s): the pick is not sent yet.
-    expect(picked()).toBe(false);
-    const before = conversationId();
-    const newButton = document.querySelector<HTMLButtonElement>(
-      'header button[aria-label="chatbot.newConversation"]'
-    )!;
-    await act(async () => {
-      fireEvent.click(newButton);
-      await new Promise((r) => setTimeout(r, 100));
-    });
-    // Flushed at once, before the restart: the earlier conversation's turns are kept.
-    expect(picked()).toBe(true);
-    expect(sentTurns().every((turn) => turn.conversationId === before)).toBe(true);
-    expect(conversationId()).not.toBe(before);
-    expect(sentTurns().some((turn) => 'newConversation' in (turn.input ?? {}))).toBe(false);
-    view.unmount();
-  });
-
-  it('a guest: the conversation lives in the browser (a page load restores it), New replaces it; no History, no server read', async () => {
-    registerChatbotHost(() => ({ ...implementingHost(), widget: { defaultOpen: true } }));
-    mem.items = [menuRow];
-    const first = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    const reply = () =>
-      [...document.querySelectorAll<HTMLButtonElement>('[role=log] button')].find(
-        (b) => b.textContent === 'Cart'
-      );
-    await waitFor(() => expect(reply()).toBeDefined(), { timeout: 5000 });
-    await act(async () => {
-      fireEvent.click(reply()!);
-      await new Promise((r) => setTimeout(r, 100));
-    });
-    const kept = conversationId()!;
-    expect(storedGuest()?.snapshot).toMatchObject({ conversationId: kept });
-    expect(document.querySelector('header button[aria-label="chatbot.history.open"]')).toBeNull();
-    first.unmount();
-    act(() => useOverlayStore.getState().closeAll());
-
-    // A page load in the same browser: the same conversation, not restarted.
-    await act(() => loadNewPage());
-    const second = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await waitFor(() => expect(conversationId()).toBe(kept), { timeout: 5000 });
-    expect(useChatbotStore.getState().conversation?.messages.some((m) => m.choiceId === 'a')).toBe(
-      true
-    );
-    const newButton = () =>
-      document.querySelector<HTMLButtonElement>(
-        'header button[aria-label="chatbot.newConversation"]'
-      );
-    await waitFor(() => expect(newButton()?.disabled).toBe(false), { timeout: 5000 });
-    await act(async () => {
-      fireEvent.click(newButton()!);
-      await new Promise((r) => setTimeout(r, 100));
-    });
-    expect(conversationId()).not.toBe(kept);
-    expect(storedGuest()?.snapshot).toMatchObject({ conversationId: conversationId() });
-    expect(mem.conversations).not.toHaveBeenCalled();
-    expect(mem.conversation).not.toHaveBeenCalled();
-    second.unmount();
-  });
-
-  it('signed in: the queued turns are saved, then the latest conversation continues from its turns; History shows', async () => {
-    registerChatbotHost(implementingHost);
-    mem.items = [menuRow];
-    mem.visitor = { passes: () => false, userId: 'u1', ready: true };
-    mem.conversations.mockImplementation(async () => [summary('c-old')]);
-    mem.conversation.mockImplementation(async () => storedTurns('c-old'));
-    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await waitFor(() => expect(conversationId()).toBe('c-old'), { timeout: 5000 });
-    expect(mem.conversations).toHaveBeenCalledWith('probe', 'u1');
-    expect(mem.conversation).toHaveBeenCalledWith('probe', 'u1', 'c-old');
-    const state = useChatbotStore.getState().conversation!;
-    expect(state.status).toBe('waiting');
-    expect(state.messages.map((m) => m.id)).toEqual([
-      'turn:c-old:1',
-      'turn:c-old:2',
-      'turn:c-old:3',
-    ]);
-    // Nothing of the conversation kept in the browser.
-    expect(guestCopy()).toBeUndefined();
-    act(() => useOverlayStore.getState().openChat());
-    await waitFor(() =>
-      expect(
-        document.querySelector('header button[aria-label="chatbot.history.open"]')
-      ).not.toBeNull()
-    );
-    view.unmount();
-  });
-
-  it('signed in: the latest conversation served to another audience continues, with this release’s welcome below it (rule 2, owner 2026-12-08)', async () => {
-    registerChatbotHost(() => ({ ...implementingHost(), widget: { defaultOpen: true } }));
-    mem.items = [menuRow];
-    mem.visitor = { passes: () => false, userId: 'u1', ready: true };
-    mem.conversations.mockImplementation(async () => [summary('c-pro', 'pro')]);
-    mem.conversation.mockImplementation(async () => storedTurns('c-pro'));
-    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await waitFor(
-      () => expect(useChatbotStore.getState().conversation?.messages.length).toBeGreaterThan(3),
-      { timeout: 5000 }
-    );
-    const state = useChatbotStore.getState().conversation!;
-    expect(state.conversationId).toBe('c-pro');
-    expect(state.messages.slice(0, 3).map((m) => m.id)).toEqual([
-      'turn:c-pro:1',
-      'turn:c-pro:2',
-      'turn:c-pro:3',
-    ]);
-    expect(state.messages[3]).toMatchObject({ actor: 'bot', nodeId: 'menu' });
-    view.unmount();
-  });
-
-  it('History shows a past conversation verbatim, as the visitor saw it, after the tree changed', async () => {
-    registerChatbotHost(() => ({ ...implementingHost(), widget: { defaultOpen: true } }));
-    mem.items = [menuRow];
-    mem.visitor = { passes: () => false, userId: 'u1', ready: true };
-    // The past conversation's turns as stored then: the texts it showed, not today's ("Hello", "Cart").
-    const then = { hi: 'Hello from before', cart: 'Old cart' } as const;
-    const verbatim = (turns: ChatHistoryTurn[]): ChatHistoryTurn[] =>
-      turns.map((turn) => ({
-        ...turn,
-        outputs: storedChatOutputs(
-          renderChatOutputs(turn.outputs ?? [], (text) => then[text.key as keyof typeof then])
-        ),
-      }));
-    mem.conversations.mockImplementation(async () => [
-      summary('c-now'),
-      { ...summary('c-past'), opening: { type: 'text', text: { key: 'cart', rendered: 'Old cart' } } },
-    ]);
-    mem.conversation.mockImplementation(async (...args) =>
-      args[2] === 'c-past' ? verbatim(storedTurns('c-past')) : storedTurns('c-now')
-    );
-    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await waitFor(() => expect(conversationId()).toBe('c-now'), { timeout: 5000 });
-    const log = () => document.querySelector('[role=log]')!;
-    const historyButton = () =>
-      document.querySelector<HTMLButtonElement>('header button[aria-label="chatbot.history.open"]');
-    await waitFor(() => expect(historyButton()).not.toBeNull());
-    await act(async () => {
-      fireEvent.click(historyButton()!);
+      routed({ outcome: 'capability', name: 'problem', confidence: 0.9 });
       await new Promise((r) => setTimeout(r, 20));
     });
-    const rows = [...log().querySelectorAll<HTMLButtonElement>('li button')];
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!.textContent).toContain('Old cart');
-    await act(async () => {
-      fireEvent.click(rows[0]!);
-      await new Promise((r) => setTimeout(r, 20));
-    });
-    expect(mem.conversation).toHaveBeenCalledWith('probe', 'u1', 'c-past');
-    expect(log().textContent).toContain('Hello from before');
-    expect(log().textContent).toContain('Old cart');
-    // Not today's wording ("Hello", "Cart").
-    expect(log().textContent).not.toContain('Cart');
-    view.unmount();
-  });
-
-  it('sign-in mid-chat: the tab conversation is claimed and continues; sign-out starts a new guest one', async () => {
-    registerChatbotHost(() => ({ ...implementingHost(), widget: { defaultOpen: true } }));
-    mem.items = [menuRow];
-    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    const reply = () =>
-      [...document.querySelectorAll<HTMLButtonElement>('[role=log] button')].find(
-        (b) => b.textContent === 'Cart'
-      );
-    await waitFor(() => expect(reply()).toBeDefined(), { timeout: 5000 });
-    await act(async () => {
-      fireEvent.click(reply()!);
-      await new Promise((r) => setTimeout(r, 100));
-    });
-    const guest = conversationId()!;
-    const order: string[] = [];
-    mem.append.mockImplementation(async () => void order.push('saved'));
-    mem.claim.mockImplementation(async (id) => {
-      order.push(`claim ${id}`);
-      return { claimed: true };
-    });
-    // The server lists the claimed conversation as the account's latest.
-    mem.conversations.mockImplementation(async () => [summary(guest)]);
-    mem.conversation.mockImplementation(async (...args) => {
-      order.push(`read ${String(args[2])}`);
-      return storedTurns(guest);
-    });
-
-    mem.visitor = { passes: () => false, userId: 'u1', ready: true };
-    view.rerender(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await waitFor(() => expect(mem.claim).toHaveBeenCalled(), { timeout: 5000 });
-    await waitFor(() =>
-      expect(useChatbotStore.getState().conversation?.messages[0]?.id).toBe(`turn:${guest}:1`)
-    );
-    expect(order).toEqual(['saved', `claim ${guest}`, `read ${guest}`]);
-    expect(conversationId()).toBe(guest);
-    expect(guestCopy()).toBeUndefined();
-    expect(storedGuest()).toBeUndefined();
-    // Same audience (public): no welcome below it.
-    expect(useChatbotStore.getState().conversation?.messages).toHaveLength(3);
-
-    mem.visitor = { passes: () => false, userId: null, ready: true };
-    view.rerender(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await waitFor(() => expect(conversationId()).not.toBe(guest), { timeout: 5000 });
-    expect(mem.claim).toHaveBeenCalledTimes(1);
-    view.unmount();
-  });
-
-  // Owner 2026-12-08: a refused or failed claim is any sign-in without a guest chat: the
-  // account's latest conversation continues (none: a new one). One rule, no exception.
-  it.each([
-    ['refused', 'c-old'],
-    ['failed', null],
-  ] as const)(
-    'sign-in: a %s claim is logged and the account’s latest conversation continues (%s)',
-    async (outcome, latest) => {
-      registerChatbotHost(() => ({ ...implementingHost(), widget: { defaultOpen: true } }));
-      mem.items = [menuRow];
-      const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-      await waitFor(() => expect(useChatbotStore.getState().conversation?.status).toBe('waiting'), {
-        timeout: 5000,
-      });
-      const guest = conversationId()!;
-      mem.claim.mockImplementation(async () => {
-        if (outcome === 'failed') throw new Error('network down');
-        return { claimed: false };
-      });
-      if (latest) {
-        mem.conversations.mockImplementation(async () => [summary(latest)]);
-        mem.conversation.mockImplementation(async () => storedTurns(latest));
-      }
-      mem.visitor = { passes: () => false, userId: 'u1', ready: true };
-      view.rerender(withBot(<ChatBotMount />, { bot: 'probe' }));
-      await waitFor(() => expect(mem.claim).toHaveBeenCalledWith(guest), { timeout: 5000 });
-      await waitFor(() => expect(conversationId()).not.toBe(guest));
-      await waitFor(() => expect(useChatbotStore.getState().conversation?.status).toBe('waiting'));
-      if (latest) expect(conversationId()).toBe(latest);
-      else expect(mem.conversation).not.toHaveBeenCalled();
-      expect(useChatbotStore.getState().guest.probe).toBeUndefined();
-      expect(mem.handleError).toHaveBeenCalledWith(
-        expect.objectContaining({ message: expect.stringContaining('not kept at sign-in') }),
-        expect.anything()
-      );
-      view.unmount();
+    observer.disconnect();
+    expect(dots()).toBeNull();
+    expect(buttons('Damaged')).toHaveLength(1);
+    // every painted state: the dots with nothing of the step, or the whole step without the dots
+    for (const frame of frames) {
+      const whole = frame.question && frame.options && frame.cancel && !frame.dots;
+      const waiting = !frame.question && !frame.options && !frame.cancel;
+      expect(whole || waiting).toBe(true);
     }
-  );
-
-  it('a turn number another device wrote first (conflict): logged, the conversation opens again from the server', async () => {
-    registerChatbotHost(implementingHost);
-    mem.items = [menuRow];
-    mem.visitor = { passes: () => false, userId: 'u1', ready: true };
-    mem.conversations.mockImplementation(async () => [summary('c-old')]);
-    mem.conversation.mockImplementation(async () => storedTurns('c-old'));
-    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await waitFor(() => expect(conversationId()).toBe('c-old'), { timeout: 5000 });
-    expect(mem.conversations).toHaveBeenCalledTimes(1);
-    mem.append.mockImplementation(async (_batch, userId) => {
-      expect(userId).toBe('u1');
-      throw new DoNotDevError('another device', ERROR_CODES.CONFLICT);
-    });
-    // The other device's turn 4 is stored: this one's next turn (4) conflicts.
-    mem.conversation.mockImplementation(async () => [
-      ...storedTurns('c-old'),
-      {
-        conversationId: 'c-old',
-        seq: 4,
-        at: new Date().toISOString(),
-        actor: 'user',
-        nodeId: 'menu',
-        input: { choiceId: 'a' },
-        outputs: [],
-      },
-    ]);
-    await act(async () => {
-      await useChatbotStore.getState().engine!.choose('a', 'menu');
-      await useChatbotStore.getState().engine!.restart();
-    });
-    // Each conflicting batch (the pick, then the restart's welcome) opens the conversation again.
-    await waitFor(() => expect(mem.conversations.mock.calls.length).toBeGreaterThanOrEqual(2), {
-      timeout: 5000,
-    });
-    await waitFor(() =>
-      expect(useChatbotStore.getState().conversation?.messages.at(-1)?.id).toBe('turn:c-old:4')
-    );
-    mem.append.mockImplementation(async () => {});
-    view.unmount();
   });
 
-  it('headless: renders nothing, useChatbot drives the conversation', async () => {
-    registerChatbotHost(implementingHost);
-    const available: { value?: ChatbotAPI['isAvailable'] } = {};
-    const choices: { value?: ChatbotAPI['choices'] } = {};
-    const start: { value?: ChatbotAPI['start'] } = {};
-    const choose: { value?: ChatbotAPI['choose'] } = {};
-    const view = render(
-      withBot(
-        <>
-          <ChatBotMount />
-          <Probe name="isAvailable" seen={available} />
-          <Probe name="choices" seen={choices} />
-          <Probe name="start" seen={start} />
-          <Probe name="choose" seen={choose} />
-        </>,
-        { bot: 'probe', ui: 'headless' }
-      )
-    );
-    await settle();
-    expect(document.querySelector(LAUNCHER)).toBeNull();
-    expect(available.value).toBe(true);
-    expect(choices.value).toEqual([]);
-    await act(async () => {
-      await start.value?.();
-    });
-    expect(choices.value?.map((c) => c.id)).toEqual(['cart']);
-    await act(async () => {
-      await choose.value?.('cart');
-    });
-    expect(useChatbotStore.getState().conversation?.messages.length).toBeGreaterThan(1);
-    const engine = useChatbotStore.getState().engine;
-    view.unmount();
-    // Unmounting changes nothing: the store keeps the engine and its conversation.
-    expect(useChatbotStore.getState().engine).toBe(engine);
-    expect(useChatbotStore.getState().runtime).toBe('none');
-  });
-});
-
-/** A reply of the transcript by its label. */
-const reply = (label = 'Cart') =>
-  [...document.querySelectorAll<HTMLButtonElement>('[role=log] button')].find(
-    (b) => b.textContent === label
-  );
-
-/** Picks the menu's reply (`a`, labelled « Cart ») once the menu shows. */
-const pick = async () => {
-  await waitFor(() => expect(reply()).toBeDefined(), { timeout: 5000 });
-  await act(async () => {
-    fireEvent.click(reply()!);
-    await new Promise((r) => setTimeout(r, 100));
-  });
-};
-
-/** A settled conversation of `menuRow`'s tree (the menu, a pick, the answer), as another tab would hold it. */
-async function otherTabSnapshot() {
-  const tenant = useChatbotStore.getState().tenant!;
-  const other = createChatEngine({ tenant, facts: {}, channel: 'web' });
-  await other.start();
-  await other.choose('a', 'menu');
-  return other.snapshot()!;
-}
-
-/** Another tab wrote the store's persisted part: `localStorage`, then the storage event it fires here. */
-const otherTabWrites = (state: Record<string, unknown>) =>
-  act(() => {
-    window.localStorage.setItem(
-      CHATBOT_STORAGE_KEY,
-      JSON.stringify({
-        state: { guest: {}, stash: {}, notice: {}, ...state },
-        version: CHATBOT_STORAGE_VERSION,
-      })
-    );
-    window.dispatchEvent(new StorageEvent('storage', { key: CHATBOT_STORAGE_KEY }));
+  it('a step answered by typing keeps the focus in the field: never busy, never disabled', async () => {
+    await openBot();
+    // a press fills no message: the text step is asked
+    await press('Report a problem');
+    await waitFor(() => expect(logText()).toContain('What happened?'));
+    const field = document.querySelector<HTMLTextAreaElement>('[role=dialog] textarea')!;
+    act(() => field.focus());
+    const states: boolean[] = [];
+    const stop = useChatbotStore.subscribe((state) => states.push(state.busy));
+    await type('my parcel is damaged');
+    stop();
+    await waitFor(() => expect(logText()).toContain('Kind'));
+    expect(states.includes(true)).toBe(false);
+    expect(field.disabled).toBe(false);
+    expect(document.activeElement).toBe(field);
   });
 
-describe('the bot store owns the conversation (decision 2026-12-08-chatbot-store)', () => {
-  it('S1: a remount (unmount, then a new mount) reopens nothing and shows the same conversation', async () => {
-    registerChatbotHost(() => ({ ...implementingHost(), widget: { defaultOpen: true } }));
-    mem.items = [menuRow];
-    const first = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await pick();
-    const engine = useChatbotStore.getState().engine;
-    const kept = conversationId();
-    const messages = useChatbotStore.getState().conversation?.messages;
-    first.unmount();
-
-    // Another layout's client tree (router.refresh at a sign-in): the same store, the same engine.
-    const second = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await settle(200);
-    expect(useChatbotStore.getState().engine).toBe(engine);
-    expect(conversationId()).toBe(kept);
-    expect(useChatbotStore.getState().conversation?.messages).toBe(messages);
-    // The transcript as it was (the pick folded in its menu), not the welcome.
-    await waitFor(() =>
-      expect(document.querySelector('[role=log]')?.textContent).toContain('Cart')
-    );
-    expect(document.querySelector('[data-chat-welcome]')).toBeNull();
-    second.unmount();
+  it('a completed send is closed: no [Envoyer] and no pencil, its result and « Anything else? » in one bubble, no buttons under it', async () => {
+    fake.route = () => ({ outcome: 'capability', name: 'problem', confidence: 0.9 });
+    fake.call = () => ({ resultType: 'complete', structuredContent: { text: 'Ref KB-42' }, _meta: { seq: 3 } });
+    await openBot();
+    await type('my parcel is damaged');
+    await press('Damaged');
+    await press('chatbot.step.submit');
+    await waitFor(() => expect(logText()).toContain('chatbot.followUp'));
+    expect(buttons('chatbot.step.submit')).toHaveLength(0);
+    expect(buttons('chatbot.step.cancel')).toHaveLength(0);
+    expect(document.querySelectorAll('[role=log] button[aria-label="chatbot.changeAnswer"]')).toHaveLength(0);
+    const answer = [...document.querySelectorAll('[role=log] article[data-actor=bot]')].at(-1)!;
+    // one message, one bubble (one time line), rated
+    expect(answer.querySelectorAll('time')).toHaveLength(1);
+    expect(answer.textContent).toContain('Received');
+    expect(answer.textContent).toContain('Ref KB-42');
+    expect(answer.textContent).toContain('chatbot.followUp');
+    expect(answer.querySelector('button[aria-label="chatbot.rating.up"]')).not.toBeNull();
+    expect(buttons('My orders')).toHaveLength(0);
   });
 
-  it('S2: a guest copy is the browser’s (versioned), kept through a page load, cleared 30 minutes after its last turn', async () => {
-    registerChatbotHost(() => ({ ...implementingHost(), widget: { defaultOpen: true } }));
-    mem.items = [menuRow];
-    const first = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await pick();
-    const kept = conversationId()!;
-    const stored = JSON.parse(window.localStorage.getItem(CHATBOT_STORAGE_KEY)!) as {
-      version: number;
-    };
-    expect(stored.version).toBe(CHATBOT_STORAGE_VERSION);
-    expect(storedGuest()?.snapshot.conversationId).toBe(kept);
-    first.unmount();
-    act(() => useOverlayStore.getState().closeAll());
-
-    const ago = (ms: number) => {
-      const copy = guestCopy()!;
-      act(() =>
-        useChatbotStore.setState({
-          guest: { probe: { ...copy, at: new Date(Date.now() - ms).toISOString() } },
-        })
-      );
-    };
-    // 29 minutes without a turn: the next page continues it.
-    await act(() => loadNewPage());
-    ago(CHAT_GUEST_IDLE_MS - 60_000);
-    const second = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await waitFor(() => expect(conversationId()).toBe(kept), { timeout: 5000 });
-    second.unmount();
-
-    // 31 minutes: cleared, a new conversation.
-    await act(() => loadNewPage());
-    ago(CHAT_GUEST_IDLE_MS + 60_000);
-    const third = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    act(() => useOverlayStore.getState().openChat());
-    await waitFor(() => expect(useChatbotStore.getState().conversation?.status).toBe('waiting'), {
-      timeout: 5000,
-    });
-    expect(conversationId()).not.toBe(kept);
-    expect(guestCopy()?.snapshot.conversationId).not.toBe(kept);
-    third.unmount();
-  });
-
-  it('S2: another tab’s turn shows at once (storage event) and this tab numbers after it', async () => {
-    registerChatbotHost(() => ({ ...implementingHost(), widget: { defaultOpen: true } }));
-    mem.items = [menuRow];
-    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await waitFor(() => expect(reply()).toBeDefined(), { timeout: 5000 });
-    const snapshot = await otherTabSnapshot();
-
-    await otherTabWrites({ guest: { probe: { snapshot, at: new Date().toISOString() } } });
-    await waitFor(() => expect(conversationId()).toBe(snapshot.conversationId), { timeout: 5000 });
-    expect(useChatbotStore.getState().conversation?.messages).toHaveLength(
-      snapshot.messages.length
-    );
-
-    await act(async () => {
-      await useChatbotStore.getState().engine!.choose('a', 'menu');
-    });
+  it('a pencil edits a typed answer in place: Escape cancels (the window stays), Enter saves it as the step\'s answer', async () => {
+    fake.route = () => ({ outcome: 'capability', name: 'problem', confidence: 0.9 });
+    await openBot();
+    await type('my parcel is damaged');
+    await press('Damaged');
+    await waitFor(() => expect(logText()).toContain('chatbot.step.summary'));
+    const pencil = () =>
+      document.querySelector<HTMLButtonElement>('[role=log] button[aria-label="chatbot.changeAnswer"]');
+    const editor = () => document.querySelector<HTMLTextAreaElement>('[role=log] textarea');
     act(() => {
-      window.dispatchEvent(new Event('pagehide'));
+      fireEvent.click(pencil()!);
     });
-    await settle();
-    const mine = sentTurns().filter((turn) => turn.conversationId === snapshot.conversationId);
-    expect(mine[0]?.seq).toBe(snapshot.seq + 1);
-    view.unmount();
-  });
-
-  it('S2: the turn stash is the browser’s: a page sends what another page stashed; tabs add to it, never overwrite', async () => {
-    registerChatbotHost(() => ({ ...implementingHost(), widget: { defaultOpen: true } }));
-    mem.items = [menuRow];
-    const at = new Date().toISOString();
-    const stashed = (conversation: string): ChatTurnRow => ({
-      conversationId: conversation,
-      tenantId: 'probe',
-      treeVersion: 3,
-      seq: 1,
-      at,
-      channel: 'web',
-      actor: 'bot',
-      nodeId: 'menu',
-      level: 'L0',
-      outputs: [],
-      page: '/',
-      language: 'en',
-    });
-    // Another tab's page could not confirm a turn.
-    act(() => useChatbotStore.setState({ stash: { probe: [stashed('c-tab-a')] } }));
-    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await waitFor(() => expect(reply()).toBeDefined(), { timeout: 5000 });
-    expect(useChatbotStore.getState().stash.probe).toBeUndefined();
+    expect(editor()?.value).toBe('my parcel is damaged');
+    expect(document.activeElement).toBe(editor());
     act(() => {
-      window.dispatchEvent(new Event('pagehide'));
+      fireEvent.keyDown(editor()!, { key: 'Escape' });
     });
-    await settle();
-    expect(sentTurns().some((turn) => turn.conversationId === 'c-tab-a')).toBe(true);
-
-    // This page's turns are not confirmed yet when another tab's stash arrives: both are kept.
-    let confirm = () => {};
-    mem.append.mockImplementation(() => new Promise<void>((resolve) => (confirm = resolve)));
-    await pick();
-    act(() => useChatbotStore.setState({ stash: { probe: [stashed('c-tab-b')] } }));
+    expect(editor()).toBeNull();
+    expect(document.querySelector('[role=dialog]')).not.toBeNull();
+    expect(useChatbotStore.getState().flow).toMatchObject({ at: 'summary', arguments: { text: 'my parcel is damaged' } });
     act(() => {
-      window.dispatchEvent(new Event('pagehide'));
+      fireEvent.click(pencil()!);
     });
-    const stash = useChatbotStore.getState().stash.probe ?? [];
-    expect(stash.some((row) => row.conversationId === 'c-tab-b')).toBe(true);
-    expect(stash.some((row) => row.conversationId === conversationId())).toBe(true);
-    mem.append.mockImplementation(async () => {});
-    confirm();
-    view.unmount();
+    await act(async () => {
+      editor()!.value = 'two items missing';
+      fireEvent.keyDown(editor()!, { key: 'Enter' });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(editor()).toBeNull();
+    expect(logText()).toContain('What happened?: two items missing');
+    expect(useChatbotStore.getState().flow).toMatchObject({ at: 'summary', key: null, arguments: { text: 'two items missing' } });
+    expect(fake.calls).toEqual([]);
   });
 
-  it('S2: a copy of another tree (a release published meanwhile) is dropped; a new conversation starts', async () => {
-    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
-    registerChatbotHost(() => ({ ...implementingHost(), widget: { defaultOpen: true } }));
-    mem.items = [menuRow];
-    const first = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await pick();
-    const kept = conversationId()!;
-    first.unmount();
-
-    await act(() => loadNewPage());
-    mem.items = [
-      {
-        ...menuRow,
-        version: 4,
-        tree: {
-          ...menuRow.tree,
-          nodes: { ...menuRow.tree.nodes, bye: { kind: 'message', text: { key: 'cart' } } },
-        },
-      },
-    ];
-    const second = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await waitFor(() => expect(useChatbotStore.getState().conversation?.status).toBe('waiting'), {
-      timeout: 5000,
+  it("the typing limit notice: typing closed by the conversation's message cap; the field's own cap shows none", async () => {
+    fake.route = (text) =>
+      text === 'last'
+        ? { outcome: 'offtopic', text: 'Off topic', actions: [], typing: false, limit: 'session-cap-reached', _meta: { seq: 2 } }
+        : { outcome: 'offtopic', text: 'Off topic', actions: [], typing: true, _meta: { seq: 1 } };
+    await openBot();
+    const field = document.querySelector<HTMLTextAreaElement>('[role=dialog] textarea')!;
+    const notice = () => document.querySelector('[role=dialog]')?.textContent?.includes('chatbot.typingLimit');
+    await waitFor(() => expect(field.disabled).toBe(false));
+    // the field's cap is its maxLength, nothing more
+    expect(field.maxLength).toBe(300);
+    act(() => {
+      fireEvent.input(field, { target: { value: 'x'.repeat(300) } });
     });
-    expect(conversationId()).not.toBe(kept);
-    expect(guestCopy()?.snapshot.conversationId).not.toBe(kept);
-    expect(errors).toHaveBeenCalledWith(
-      '[ChatBot] conversation not opened, a new one starts',
-      expect.any(Error)
-    );
-    second.unmount();
+    expect(notice()).toBe(false);
+    act(() => {
+      fireEvent.input(field, { target: { value: '' } });
+    });
+    await type('first');
+    expect(notice()).toBe(false);
+    await type('last');
+    await waitFor(() => expect(notice()).toBe(true));
+    expect(field.disabled).toBe(true);
+    expect(useChatbotStore.getState().limitReached).toBe(true);
   });
 
-  it('S3: sign-in saves, claims, clears every tab’s copy, then the pro release continues it with its welcome below; no restart on the new facts, a remount meanwhile reopens nothing', async () => {
-    const proRow = {
-      ...menuRow,
-      id: 'r-pro',
-      audience: 'pro',
-      tree: {
-        version: 1,
-        welcome: { public: 'welcome' },
-        nodes: {
-          ...menuRow.tree.nodes,
-          welcome: { kind: 'message', text: { key: 'back' }, next: 'menu' },
-        },
-      },
-      messages: { ...menuRow.messages, back: 'Welcome back' },
-    };
-    mem.items = [menuRow, proRow];
-    const chatbot: AIChatbotConfig = {
-      bot: 'probe',
-      contract: { ...release.contract, audiences: { pro: { tier: 'pro' } } },
-    };
-    // The host's facts follow the visitor.
+  it("a message's links are anchors inside its text bubble", async () => {
+    fake.route = () => ({ outcome: 'capability', name: 'orders', confidence: 0.9 });
+    fake.call = () => ({
+      resultType: 'complete',
+      structuredContent: { text: 'Track it here:', links: [{ title: 'Tracking', url: 'https://example.com/t' }] },
+      _meta: { seq: 2 },
+    });
+    await openBot();
+    await type('where is my order');
+    await waitFor(() => expect(logText()).toContain('Tracking'));
+    const answer = [...document.querySelectorAll('[role=log] article[data-actor=bot]')].at(-1)!;
+    const anchor = answer.querySelector<HTMLAnchorElement>('a[href="https://example.com/t"]')!;
+    expect(anchor.textContent).toBe('Tracking');
+    // one bubble: the anchor shares it with the text, never "title\nurl" text
+    expect(anchor.parentElement?.closest('div')?.textContent).toContain('Track it here:');
+    expect(answer.textContent).not.toContain('https://example.com/t');
+  });
+
+  it("a search group is a card of kind `group` from the host's renderers, shown before the items", async () => {
     registerChatbotHost(() => ({
-      ...implementingHost(),
-      facts: { proStatus: mem.visitor.userId === null ? 'none' : 'approved' },
+      cards: {
+        product: ({ item }) => <span data-card="product">{String(item.name)}</span>,
+        group: ({ item }) => <span data-card="group">{String(item.brand)}</span>,
+      },
       widget: { defaultOpen: true },
     }));
-    let view = render(withBot(<ChatBotMount />, chatbot));
-    await pick();
-    const guest = conversationId()!;
-    expect(guestCopy()?.snapshot.conversationId).toBe(guest);
-
-    const order: string[] = [];
-    mem.append.mockImplementation(async () => void order.push('saved'));
-    mem.claim.mockImplementation(async (id) => {
-      order.push(`claim ${id}`);
-      return { claimed: true };
+    fake.route = () => ({ outcome: 'capability', name: 'orders', confidence: 0.9 });
+    fake.call = () => ({
+      resultType: 'complete',
+      structuredContent: {
+        cards: { kind: 'product', items: [{ name: 'Serum' }, { name: 'Cream' }] },
+        group: { id: 'b1', label: 'Brand', card: { brand: 'Dr. Misimou' } },
+      },
+      _meta: { seq: 2 },
     });
-    const unsubscribe = useChatbotStore.subscribe((state, previous) => {
-      if (previous.guest.probe && !state.guest.probe) order.push('cleared');
-    });
-    // The server lists the claimed conversation as the account's latest.
-    mem.conversations.mockImplementation(async () => [summary(guest)]);
-    mem.conversation.mockImplementation(async (...args) => {
-      order.push(`read ${String(args[2])}`);
-      return storedTurns(guest);
-    });
-
-    mem.visitor = {
-      passes: (rule: { tier?: string }) => rule.tier === 'pro',
-      userId: 'u1',
-      ready: true,
-    } as typeof mem.visitor;
-    view.rerender(withBot(<ChatBotMount />, chatbot));
-    // router.refresh: the whole client tree remounts in the same page.
-    view.unmount();
-    view = render(withBot(<ChatBotMount />, chatbot));
-    await waitFor(
-      () => expect(useChatbotStore.getState().conversation?.messages.length).toBeGreaterThan(3),
-      { timeout: 5000 }
-    );
-    unsubscribe();
-
-    expect(order.slice(0, 4)).toEqual(['saved', `claim ${guest}`, 'cleared', `read ${guest}`]);
-    expect(mem.claim).toHaveBeenCalledTimes(1);
-    const state = useChatbotStore.getState().conversation!;
-    expect(state.conversationId).toBe(guest);
-    expect(state.messages.slice(0, 3).map((m) => m.id)).toEqual([
-      `turn:${guest}:1`,
-      `turn:${guest}:2`,
-      `turn:${guest}:3`,
+    await openBot();
+    await type('something for dry skin');
+    await waitFor(() => expect(document.querySelectorAll('[data-card]')).toHaveLength(3));
+    expect([...document.querySelectorAll('[data-card]')].map((c) => `${c.getAttribute('data-card')}:${c.textContent}`)).toEqual([
+      'group:Dr. Misimou',
+      'product:Serum',
+      'product:Cream',
     ]);
-    // The pro release's welcome below the guest exchange.
-    expect(state.messages[3]).toMatchObject({ actor: 'bot', nodeId: 'welcome' });
-    expect(guestCopy()).toBeUndefined();
-    expect(storedGuest()).toBeUndefined();
-    act(() => {
-      window.dispatchEvent(new Event('pagehide'));
-    });
-    await settle();
-    // No restart: every turn belongs to the guest's conversation; the welcome is the pro release's.
-    expect(sentTurns().every((turn) => turn.conversationId === guest)).toBe(true);
-    expect(sentTurns().some((turn) => turn.nodeId === 'welcome' && turn.audience === 'pro')).toBe(
-      true
-    );
-    view.unmount();
-  });
-
-  it('S4: signed in, the account’s conversation is read once per visitor, whatever mounts', async () => {
-    registerChatbotHost(implementingHost);
-    mem.items = [menuRow];
-    mem.visitor = { passes: () => false, userId: 'u1', ready: true };
-    mem.conversations.mockImplementation(async () => [summary('c-old')]);
-    mem.conversation.mockImplementation(async () => storedTurns('c-old'));
-    const first = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await waitFor(() => expect(conversationId()).toBe('c-old'), { timeout: 5000 });
-    first.rerender(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await settle();
-    first.unmount();
-    const second = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await settle();
-    second.rerender(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await settle();
-    expect(conversationId()).toBe('c-old');
-    expect(mem.conversations).toHaveBeenCalledTimes(1);
-    expect(mem.conversation).toHaveBeenCalledTimes(1);
-    second.unmount();
-  });
-
-  it('S4: another tab saved a turn of the account (its notice): this tab reads the conversation again', async () => {
-    registerChatbotHost(implementingHost);
-    mem.items = [menuRow];
-    mem.visitor = { passes: () => false, userId: 'u1', ready: true };
-    mem.conversations.mockImplementation(async () => [summary('c-old')]);
-    mem.conversation.mockImplementation(async () => storedTurns('c-old'));
-    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await waitFor(() => expect(conversationId()).toBe('c-old'), { timeout: 5000 });
-    mem.conversation.mockImplementation(async () => [
-      ...storedTurns('c-old'),
-      {
-        conversationId: 'c-old',
-        seq: 4,
-        at: new Date().toISOString(),
-        actor: 'user',
-        nodeId: 'menu',
-        input: { choiceId: 'a' },
-        outputs: [],
-      },
-    ]);
-    await otherTabWrites({ notice: { probe: { userId: 'u1', conversationId: 'c-old', seq: 4 } } });
-    await waitFor(
-      () =>
-        expect(useChatbotStore.getState().conversation?.messages.at(-1)?.id).toBe('turn:c-old:4'),
-      { timeout: 5000 }
-    );
-    expect(mem.conversations).toHaveBeenCalledTimes(2);
-    // Another account's notice is not this visitor's.
-    await otherTabWrites({ notice: { probe: { userId: 'u2', conversationId: 'c-new', seq: 9 } } });
-    await settle();
-    expect(mem.conversations).toHaveBeenCalledTimes(2);
-    view.unmount();
-  });
-
-  it('S4: sign-out drops the account’s conversation; the guest starts empty (no copy left in the browser is restored)', async () => {
-    registerChatbotHost(() => ({ ...implementingHost(), widget: { defaultOpen: true } }));
-    mem.items = [menuRow];
-    mem.visitor = { passes: () => false, userId: 'u1', ready: true };
-    mem.conversations.mockImplementation(async () => [summary('c-old')]);
-    mem.conversation.mockImplementation(async () => storedTurns('c-old'));
-    const view = render(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await waitFor(() => expect(conversationId()).toBe('c-old'), { timeout: 5000 });
-    // A guest copy left in the browser (another tab wrote it before its sign-in).
-    const left = await otherTabSnapshot();
-    act(() =>
-      useChatbotStore.setState({
-        guest: { probe: { snapshot: left, at: new Date().toISOString() } },
-      })
-    );
-
-    mem.visitor = { passes: () => false, userId: null, ready: true };
-    view.rerender(withBot(<ChatBotMount />, { bot: 'probe' }));
-    await waitFor(() => expect(conversationId()).not.toBe('c-old'), { timeout: 5000 });
-    expect(conversationId()).not.toBe(left.conversationId);
-    expect(guestCopy()?.snapshot.conversationId).not.toBe(left.conversationId);
-    expect(mem.claim).not.toHaveBeenCalled();
-    view.unmount();
-  });
-});
-
-describe('busy on a user change (userChangeDelayMs, decision 2026-12-08-chatbot-store S5)', () => {
-  const DELAY = 10_000;
-  /** A release per audience, each with its own welcome (tree content), the guest's nodes kept. */
-  const audienceRow = (audience: string, welcome: string, text: string) => ({
-    ...menuRow,
-    id: `r-${audience}`,
-    audience,
-    tree: {
-      version: 1,
-      welcome: { public: welcome },
-      nodes: {
-        ...menuRow.tree.nodes,
-        [welcome]: { kind: 'message', text: { key: welcome }, next: 'menu' },
-      },
-    },
-    messages: { ...menuRow.messages, [welcome]: text },
-  });
-  const customerRow = audienceRow('customer', 'study', 'We are studying your request');
-  const proRow = audienceRow('pro', 'welcome', 'Welcome, pro');
-  const chatbot = (userChangeDelayMs?: number): AIChatbotConfig => ({
-    bot: 'probe',
-    contract: {
-      ...release.contract,
-      audiences: { customer: { tier: 'customer' }, pro: { tier: 'pro' } },
-    },
-    ...(userChangeDelayMs === undefined ? {} : { userChangeDelayMs }),
-  });
-  /** The signed-in visitor `u1`, passing the rules of `tiers`. */
-  const signedIn = (...tiers: string[]) =>
-    ({
-      passes: (rule: { tier?: string }) => tiers.includes(rule.tier ?? ''),
-      userId: 'u1',
-      ready: true,
-    }) as typeof mem.visitor;
-  /** The launcher's busy state (what the widget hands it: dots, disabled). */
-  const busy = () => useChatbotStore.getState().busy;
-  /** The welcomes in the conversation on screen, in order. */
-  const welcomes = () =>
-    (useChatbotStore.getState().conversation?.messages ?? [])
-      .filter((m) => m.actor === 'bot' && (m.nodeId === 'study' || m.nodeId === 'welcome'))
-      .map((m) => m.nodeId);
-  const newButton = () =>
-    document.querySelector<HTMLButtonElement>(
-      'header button[aria-label="chatbot.newConversation"]'
-    );
-  const pass = (ms: number) =>
-    act(async () => {
-      await vi.advanceTimersByTimeAsync(ms);
-    });
-  /** The server holds what was sent (the account's conversation read back). */
-  const served = () => {
-    mem.conversations.mockImplementation(async () => {
-      const last = sentTurns().at(-1);
-      return last ? [summary(last.conversationId, last.audience)] : [];
-    });
-    mem.conversation.mockImplementation(async (...args) =>
-      sentTurns()
-        .filter((turn) => turn.conversationId === args[2])
-        .map((turn) => ({
-          conversationId: turn.conversationId,
-          seq: turn.seq,
-          at: new Date().toISOString(),
-          actor: turn.actor,
-          nodeId: turn.nodeId,
-          input: turn.input,
-          outputs: turn.outputs,
-        }))
-    );
-  };
-  /** The visitor's status as the host gives it (a fact the contract may mark `userStatus`). */
-  let proStatus = 'none';
-  /** A guest chats (a pick), the panel open; returns the view and the conversation. */
-  const guestChats = async (config: AIChatbotConfig) => {
-    registerChatbotHost(() => ({
-      ...implementingHost(),
-      facts: { proStatus },
-      widget: { defaultOpen: true },
-    }));
-    mem.items = [menuRow, customerRow, proRow];
-    const view = render(withBot(<ChatBotMount />, config));
-    await pick();
-    served();
-    // From the sign-in on, the delay is jumped over (real time still runs: the engine, waitFor).
-    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout'] });
-    return { view, guest: conversationId()! };
-  };
-  const becomes = (
-    view: ReturnType<typeof render>,
-    visitor: typeof mem.visitor,
-    config: AIChatbotConfig
-  ) =>
-    act(async () => {
-      mem.visitor = visitor;
-      view.rerender(withBot(<ChatBotMount />, config));
-      await new Promise((r) => setTimeout(r, 50));
-    });
-
-  afterEach(() => {
-    vi.useRealTimers();
-    proStatus = 'none';
-  });
-
-  it('sign-in: busy for the delay (dots, controls off), then the customer welcome below the guest exchange', async () => {
-    const config = chatbot(DELAY);
-    const { view, guest } = await guestChats(config);
-    await becomes(view, signedIn('customer'), config);
-    expect(busy()).toBe(true);
-    expect(newButton()?.disabled).toBe(true);
-    await pass(DELAY - 1000);
-    expect(busy()).toBe(true);
-    expect(welcomes()).toEqual([]);
-    await pass(1000);
-    await waitFor(() => expect(welcomes()).toEqual(['study']), { timeout: 5000 });
-    expect(busy()).toBe(false);
-    expect(newButton()?.disabled).toBe(false);
-    expect(conversationId()).toBe(guest);
-    view.unmount();
-  });
-
-  it('sign-in, the pro approval within the delay: one welcome, the pro one', async () => {
-    const config = chatbot(DELAY);
-    const { view, guest } = await guestChats(config);
-    await becomes(view, signedIn('customer'), config);
-    await pass(DELAY / 2);
-    await becomes(view, signedIn('customer', 'pro'), config);
-    expect(busy()).toBe(true);
-    await pass(DELAY);
-    await waitFor(() => expect(welcomes()).toEqual(['welcome']), { timeout: 5000 });
-    expect(conversationId()).toBe(guest);
-    act(() => {
-      window.dispatchEvent(new Event('pagehide'));
-    });
-    await settle();
-    expect(sentTurns().some((turn) => turn.nodeId === 'study')).toBe(false);
-    view.unmount();
-  });
-
-  it('access change: customer for a while, then the pro approval (late or manual): busy again for the delay, then the pro welcome below the customer one, same conversation', async () => {
-    const config = chatbot(DELAY);
-    const { view, guest } = await guestChats(config);
-    await becomes(view, signedIn('customer'), config);
-    await pass(DELAY);
-    await waitFor(() => expect(welcomes()).toEqual(['study']), { timeout: 5000 });
-    // The customer's welcome is saved; minutes later the approval lands (page still open).
-    act(() => {
-      window.dispatchEvent(new Event('pagehide'));
-    });
-    await settle();
-    await pass(60_000);
-    await becomes(view, signedIn('customer', 'pro'), config);
-    expect(busy()).toBe(true);
-    expect(newButton()?.disabled).toBe(true);
-    await pass(DELAY - 1000);
-    expect(busy()).toBe(true);
-    expect(welcomes()).toEqual(['study']);
-    await pass(1000);
-    await waitFor(() => expect(welcomes()).toEqual(['study', 'welcome']), { timeout: 5000 });
-    expect(busy()).toBe(false);
-    expect(conversationId()).toBe(guest);
-    view.unmount();
-  });
-
-  it('sign-in: the guest exchange continues verbatim, as the guest saw it, whatever the customer release says (:177)', async () => {
-    const config = chatbot(DELAY);
-    const { view, guest } = await guestChats(config);
-    // The customer release words the guest's steps differently.
-    mem.items = [
-      menuRow,
-      {
-        ...customerRow,
-        id: 'r-customer-4',
-        version: 4,
-        messages: { ...customerRow.messages, hi: 'Hi there, customer', cart: 'Basket' },
-      },
-      proRow,
-    ];
-    await becomes(view, signedIn('customer'), config);
-    await pass(DELAY);
-    await waitFor(() => expect(welcomes()).toEqual(['study']), { timeout: 5000 });
-    expect(conversationId()).toBe(guest);
-    const [first] = useChatbotStore.getState().conversation!.messages;
-    expect(first).toMatchObject({
-      id: `turn:${guest}:1`,
-      outputs: [{ type: 'text', text: { key: 'hi', rendered: 'Hello' } }, expect.anything()],
-    });
-    const log = () => document.querySelector('[role=log]')?.textContent ?? '';
-    // The new bot lines show after their typing dots.
-    await pass(10_000);
-    await waitFor(() => expect(log()).toContain('Basket'), { timeout: 5000 });
-    // The guest's lines as the guest saw them; the customer's welcome in the customer's words.
-    expect(log()).toContain('Hello');
-    expect(log()).toContain('Cart');
-    expect(log()).toContain('Hi there, customer');
-    view.unmount();
-  }, 15000);
-
-  it('status change (an application sent: none → pending, same audience): busy for the delay, then the tree’s welcome below, same conversation', async () => {
-    const base = chatbot(DELAY);
-    const config: AIChatbotConfig = {
-      ...base,
-      contract: { ...base.contract!, facts: [{ name: 'proStatus', type: 'string', userStatus: true }] },
-    };
-    const { view, guest } = await guestChats(config);
-    await becomes(view, signedIn('customer'), config);
-    await pass(DELAY);
-    await waitFor(() => expect(welcomes()).toEqual(['study']), { timeout: 5000 });
-    act(() => {
-      window.dispatchEvent(new Event('pagehide'));
-    });
-    await settle();
-    proStatus = 'pending';
-    await becomes(view, signedIn('customer'), config);
-    expect(busy()).toBe(true);
-    expect(newButton()?.disabled).toBe(true);
-    await pass(DELAY - 1000);
-    expect(busy()).toBe(true);
-    expect(welcomes()).toEqual(['study']);
-    await pass(1000);
-    await waitFor(() => expect(welcomes()).toEqual(['study', 'study']), { timeout: 5000 });
-    expect(busy()).toBe(false);
-    expect(conversationId()).toBe(guest);
-    view.unmount();
-  });
-
-  it('sign-out: busy for the delay, then an empty guest conversation', async () => {
-    const config = chatbot(DELAY);
-    const { view, guest } = await guestChats(config);
-    await becomes(view, signedIn('customer'), config);
-    await pass(DELAY);
-    await waitFor(() => expect(welcomes()).toEqual(['study']), { timeout: 5000 });
-    await becomes(view, { passes: () => false, userId: null, ready: true }, config);
-    expect(busy()).toBe(true);
-    await pass(DELAY - 1000);
-    expect(busy()).toBe(true);
-    expect(conversationId()).toBe(guest);
-    await pass(1000);
-    await waitFor(() => expect(conversationId()).not.toBe(guest), { timeout: 5000 });
-    expect(busy()).toBe(false);
-    const messages = useChatbotStore.getState().conversation?.messages ?? [];
-    expect(messages.some((m) => m.id.startsWith(`turn:${guest}:`))).toBe(false);
-    expect(welcomes()).toEqual([]);
-    view.unmount();
-  });
-
-  it('0 (the default): no freeze, the welcome as soon as the release is read', async () => {
-    const config = chatbot();
-    const { view, guest } = await guestChats(config);
-    const seen: boolean[] = [];
-    const unsubscribe = useChatbotStore.subscribe((state) => seen.push(state.userChange));
-    await becomes(view, signedIn('customer'), config);
-    await waitFor(() => expect(welcomes()).toEqual(['study']), { timeout: 5000 });
-    expect(conversationId()).toBe(guest);
-    expect(seen.includes(true)).toBe(false);
-    unsubscribe();
-    view.unmount();
   });
 });

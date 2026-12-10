@@ -2,63 +2,54 @@
 
 /**
  * @fileoverview Chatbot host registration
- * @description The app implements its bot's host contract once, in client code, as a React hook
- * (facts are live app state) and registers it at module load, before the first render
- * (pattern: `configureProviders` in `src/config/providers.ts`): `registerChatbotHost(useAppChatHost)`.
- * The bot calls the registered hook on every render (so the hook order never changes: register
- * before rendering, never later). No host registered: the bot runs on the session facts only
- * (`audience`), and a published contract that names app parts fails loud (logged, bot
- * not shown, page unaffected).
+ * @description What the app gives its bot's browser side, once, in client code, as a React hook
+ * registered at module load, before the first render (pattern: `configureProviders` in
+ * `src/config/providers.ts`): `registerChatbotHost(useAppChatHost)`. The host holds only what
+ * runs or renders in the browser: the browser capabilities' handlers (open the cart, the
+ * sign-in sheet), card renderers, custom step components, the hand-over address and how the
+ * widget looks. Facts, permissions, lookups and texts are the server's (`defineAI`). The bot
+ * calls the registered hook on every render (so the hook order never changes: register before
+ * rendering, never later).
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.3.11
  * @author AMBROISE PARK Consulting
  */
 
-import type { ChatFacts, ChatText, ChatTextParam } from '@donotdev/core';
-
+import type { ChatHostHandoff } from './handoff';
 import type {
   ChatAvatar,
   ChatBotWidgetOptions,
   ChatCardRenderer,
+  ChatStepRenderer,
 } from './react/types';
-import type { ChatActionHandler, ChatResolver } from './types';
+import type { BrowserHandler } from './store/types';
 
-/**
- * Live text values as a host gives them, by placeholder name: an unset one may be absent,
- * `undefined` or `null` (it renders empty).
- */
-export type ChatHostParams = Readonly<
-  Record<string, ChatTextParam | null | undefined>
->;
-
-/**
- * What the registered host hook returns on every render: the implementation of the contract
- * (`appConfig.ai.chatbot.contract`) and how the widget looks.
- */
+/** What the registered host hook returns on every render. */
 export interface ChatbotHost {
   /**
-   * False while the facts the conversation starts from are not final (a profile still loading):
-   * the bot waits, nothing is shown. True: the bot runs.
+   * Handlers of the app's browser capabilities (`defineBrowserCapability` on the server), by
+   * capability name. Run only on the visitor's press of their button, never on typed text; the
+   * panel closes first. Read on each press.
    */
-  ready: boolean;
-  /** App facts the contract declares, current values (synced on every render). */
-  facts?: ChatFacts;
+  browser?: Readonly<Record<string, BrowserHandler>>;
   /**
-   * Live text values the contract declares (`{{name}}`), read on every render. Pass them as they
-   * are: an unset one (absent, `undefined` or `null`) renders empty, and the tree hides its line
-   * through the matching fact.
+   * Card renderers by `content.cards.kind`, read on every render. The kind `group` draws the
+   * group (a brand) a `search` answer carries (`content.group.card`), before its items: the
+   * framework has no default look for it.
    */
-  params?: ChatHostParams;
-  /**
-   * Action handlers by contract action name. Read once, when the conversation engine is created:
-   * read changing values through refs.
-   */
-  actions?: Readonly<Record<string, ChatActionHandler>>;
-  /** Lookups (engine resolvers) by contract lookup name. Read once, like `actions`. */
-  lookups?: Readonly<Record<string, ChatResolver>>;
-  /** Card renderers by contract card kind, read on every render. */
   cards?: Readonly<Record<string, ChatCardRenderer>>;
+  /**
+   * Custom step components, by the step's `format` (an app's named format, `date`...) or, without
+   * one, its field name. Absent: the framework's step (typed answer, or option buttons).
+   */
+  steps?: Readonly<Record<string, ChatStepRenderer>>;
+  /**
+   * The framework's e-mail hand-over, the handler of the built-in `contact` capability when it is
+   * a browser one (`contact({ channel: 'mailto' })`): the address, optionally its own subject and
+   * body. The visitor's mail app opens on a press of the contact button, never on typed text.
+   */
+  handoff?: ChatHostHandoff;
   /** How the framework widget looks and behaves (title, teaser, dictation, transcript…). */
   widget?: ChatBotWidgetOptions;
 }
@@ -66,8 +57,8 @@ export interface ChatbotHost {
 /** The host hook an app registers. */
 export type UseChatbotHost = () => ChatbotHost;
 
-/** The host of a bot with no app part: ready at once, session facts only. */
-const builtinHost: ChatbotHost = { ready: true };
+/** The host of a bot with no browser part. */
+const builtinHost: ChatbotHost = {};
 const useBuiltinChatbotHost: UseChatbotHost = () => builtinHost;
 
 let registered: UseChatbotHost | null = null;
@@ -78,7 +69,7 @@ let registered: UseChatbotHost | null = null;
  * replaces the previous one (hot reload); registering after the bot rendered changes its hook
  * order (React throws).
  *
- * @param useHost - React hook returning the host (facts, live values, actions, lookups, cards, widget)
+ * @param useHost - React hook returning the host (browser handlers, cards, steps, hand-over, widget)
  *
  * @example
  * ```ts
@@ -86,11 +77,10 @@ let registered: UseChatbotHost | null = null;
  * import { registerChatbotHost } from '@donotdev/ai';
  *
  * function useShopChatHost(): ChatbotHost {
- *   const cart = useCart();
  *   return {
- *     ready: true,
- *     facts: { cartCount: cart.count },
- *     actions: { openCart: () => openCartDrawer() },
+ *     browser: { openCart: () => openCartDrawer() },
+ *     cards: { product: ProductCard },
+ *     handoff: { email: 'hello@shop.example' },
  *   };
  * }
  * registerChatbotHost(useShopChatHost);
@@ -101,17 +91,12 @@ export function registerChatbotHost(useHost: UseChatbotHost): void {
 }
 
 /**
- * The registered host hook, or the built-in one (no app part) when none was registered.
+ * The registered host hook, or the built-in one (no browser part) when none was registered.
  *
  * @returns Host hook
  */
 export function getChatbotHostHook(): UseChatbotHost {
   return registered ?? useBuiltinChatbotHost;
-}
-
-/** Whether the app registered a host (`registerChatbotHost`). */
-export function hasChatbotHost(): boolean {
-  return registered !== null;
 }
 
 /**
@@ -121,14 +106,12 @@ export function hasChatbotHost(): boolean {
  */
 export interface ChatbotLauncherOptions {
   /**
-   * Avatar of the launcher (also drawn, large, on the panel's welcome screen) and, small, of the
-   * panel header (`placement`). Rendered in the server
-   * HTML: a pure component of static data, with the idle motion in CSS. Default: the framework's
-   * bot icon.
+   * Avatar of the launcher and, small, of the panel header (`placement`). Rendered in the server HTML: a pure component of static data,
+   * with the idle motion in CSS. Default: the framework's bot icon.
    */
   avatar?: ChatAvatar;
-  /** Accessible name of the launcher (`ns:key` quotes another namespace). Default: `ai:chatbot.defaults.launcher`. */
-  label?: ChatText;
+  /** Accessible name of the launcher, an i18n key (`ns:key`). Default: `ai:chatbot.defaults.launcher`. */
+  label?: string;
   /**
    * Load the bot's code this many milliseconds after the page loaded, without a tap. Needed for
    * what only the running bot can do on its own: the host's `teaser` (set it to the teaser's
@@ -151,7 +134,7 @@ let registeredLauncher: ChatbotLauncherOptions = builtinLauncher;
  * ```ts
  * registerChatbotLauncher({
  *   avatar: ({ placement, speaking, t }) => <ShopAvatar placement={placement} speaking={speaking} label={t('shop:chat.title')} />,
- *   label: { key: 'shop:chat.launcher' },
+ *   label: 'shop:chat.launcher',
  *   preloadAfterMs: 8000, // the host's teaser shows after 8 s: its code must be there
  * });
  * ```

@@ -5,9 +5,8 @@
  * @fileoverview ChatLauncher
  * @description The chat's launcher: the round avatar button (with its chat cue, busy dots and
  * unread count) and the teaser bubble above it, in the shell's bottom-end dock. Presentational
- * and light (no engine, no panel): `ChatWidget` renders it for a code-defined tenant, and the
- * framework's `ChatBot` mount renders it in the server HTML before the bot's code loads
- * (`ChatBotMount`). It renders the same on the server and in the hydration pass.
+ * and light (no store calls, no panel): the framework's mount (`ChatBotMount`) renders it in the
+ * server HTML before the bot's code loads. It renders the same on the server and in the hydration pass.
  *
  * @version 0.1.0
  * @since 0.3.12
@@ -19,16 +18,21 @@ import { Bot, MessageCircleMore } from 'lucide-react';
 
 import { Button, VisuallyHidden } from '@donotdev/components';
 
-import type { ChatText } from '@donotdev/core';
-
-import type { ChatLauncherTeaser } from '../useChatbot';
 import { useChatShell } from './shell';
 import type { ChatAvatar } from './types';
 
 /** Default launcher accessible name (the `ai` namespace). */
-export const DEFAULT_LAUNCHER_LABEL: ChatText = {
-  key: 'ai:chatbot.defaults.launcher',
-};
+export const DEFAULT_LAUNCHER_LABEL = 'ai:chatbot.defaults.launcher';
+
+/** The teaser bubble the running bot hands to the launcher, which draws it above itself. */
+export interface ChatLauncherTeaser {
+  /** Translated bubble text. */
+  text: string;
+  /** The visitor clicked the bubble: open the panel (on the teaser's topic). */
+  onOpen: () => void;
+  /** The visitor dismissed the bubble. */
+  onDismiss: () => void;
+}
 
 /** Attribute on the launcher button: the panel gives focus back to it on close (`focusLauncher`). */
 export const LAUNCHER_ATTRIBUTE = 'data-chatbot-launcher';
@@ -233,9 +237,9 @@ export interface ChatLauncherProps {
   avatar: ChatAvatar;
   /** Accessible name of the button, translated (the unread count is added to it). */
   label: string;
-  /** The bot is running a node: the avatar speaks. */
+  /** The bot is answering (a request runs): the avatar speaks. */
   speaking: boolean;
-  /** A new visitor's tree is loading: disabled, `aria-busy`, animated dots. */
+  /** The visitor's bot reloads after a user change: disabled, `aria-busy`, animated dots. */
   busy: boolean;
   /** Bot messages that arrived while the panel was closed. */
   unread: number;

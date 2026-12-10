@@ -2,19 +2,18 @@
 
 /**
  * @fileoverview Chatbot widget entry (`@donotdev/ai/chatbot/react`)
- * @description Web side of the bot: `ChatBot` (the app's published bot from `appConfig.ai.chatbot`:
- * release through CRUD, contract check, turns, routing; mounted by the framework) and
- * `ChatWidget` (one tenant; the window loads on first open), the shell interface (open state,
- * dock, i18n). No AI SDK. Engine types come from `@donotdev/ai/chatbot`; the SSOT hook
- * `useChatbot` and `registerChatbotHost` from `@donotdev/ai`.
+ * @description Web side of the bot: `ChatBot` (the app's bot from `appConfig.ai.chatbot`: it
+ * feeds the headless store and renders the panel; mounted by the framework through
+ * `ChatBotMount`), the shell interface (open state, dock, i18n), the widget's public types and
+ * helpers. No AI SDK. The SSOT hook `useChatbot` and `registerChatbotHost` are in `@donotdev/ai`.
  *
- * @version 0.2.0
+ * @version 0.3.0
  * @since 0.3.3
  * @author AMBROISE PARK Consulting
  */
 
 export { ChatBot } from './ChatBot';
-export { ChatWidget } from './ChatWidget';
+export type { ChatBotProps } from './ChatBot';
 export {
   ChatShellProvider,
   donotdevChatShell,
@@ -30,21 +29,13 @@ export type {
   ChatAvatar,
   ChatBotWidgetOptions,
   ChatCardRenderer,
+  ChatStepRenderer,
   ChatTeaser,
-  ChatWidgetProps,
 } from './types';
-export { useChatTreeTenant } from './useChatTreeTenant';
 export { transcriptFileName } from './helpers';
-export type { ChatTextParams } from './helpers';
 export { useDictation } from './useSpeech';
 export type {
   DictationStatus,
   UseDictationReturn,
 } from './useSpeech';
-export type {
-  ChatbotEngineConfig,
-  ChatConversationSource,
-  ChatResume,
-} from './botRuntime';
-export { useChatbotVisitor } from './visitor';
-export type { ChatbotVisitor } from './visitor';
+export { useChatbotUserId } from './visitor';

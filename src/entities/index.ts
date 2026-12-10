@@ -2,103 +2,69 @@
 
 /**
  * @fileoverview Chatbot entities (`@donotdev/ai/entities`)
- * @description The bot's storage as four plain framework entities (owner design 2026-11-30:
- * `@donotdev/ai` depends on the CRUD layer only). With `appConfig.ai.chatbot` set, `dn generate
- * sql` / `dn setup supabase` include them (`FRAMEWORK_ENTITY_FEATURES`, packages/tooling): the
- * tables, their CHECK constraints (from the field validation below), row-level security (access,
- * row access rule) and the create rate limit. The app declares nothing. This module exports exactly
- * the bot's entities (plus non-entity constants). Every read and write is a CRUD call; the only
- * SQL here is the turns entity's own (`sql`: account deletion cuts the turns' link to the person,
- * the visitor's conversations view, the sign-in claim function).
- *
- * - `chatbotDocumentEntity` (`chatbot_documents`): the draft (status `draft`, one per bot) and
- *   the published versions (status `available`, one row per version), admins only.
- * - `chatbotReleaseEntity` (`chatbot_releases`): one row per version x used audience x
- *   language, the audience's page-access rule copied in; anyone reads, row access rule
- *   `{ required, role, tier }`: a visitor reads only the rows whose rule they pass (admins read
- *   every row); admins write.
- * - `chatbotTurnEntity` (`chatbot_turns`): conversation turns; anyone (guests included) creates,
- *   rate limited per caller; admins read, update and delete (turns are kept: evidence and
- *   research); a signed-in visitor reads their own, and their conversations' summaries (the
- *   view `chatbot_conversations`). Deleting an account keeps its turns and empties their
- *   `created_by_id`; signing in makes the guest conversation open in the tab the account's
- *   (`chatbot_claim_conversation`, through the claim function).
- * - `chatbotKnowledgeEntity` (`chatbot_knowledge`): the bot's knowledge base (FAQ entries per
- *   language and level, the level's rule copied in like releases); anyone reads the rows whose
- *   rule they pass (admins every row); only the server's feeders write (service role).
+ * @description The storage of the AI capabilities (`AI_STORAGE`) as plain framework entities.
+ * With `appConfig.ai.chatbot` set, `dn generate sql` / `dn setup supabase` include them
+ * (`FRAMEWORK_ENTITY_FEATURES`, packages/tooling): the tables, their CHECK constraints (from the
+ * field validation below) and each entity's own SQL (server functions, guarded). The app declares
+ * nothing. Every table is server-only (`SERVER_ONLY_ACCESS`: no policy, so no API role reads or
+ * writes it): visitors and admins reach the data through the capabilities of the `ai` function,
+ * the admin ones gated by the app's `when`, the admin screens generated from their schemas. No
+ * screen renders these entities: field and option labels are the names and values (no texts).
+ * - `aiContextEntity` (`ai_contexts`): conversation contexts `ai/list` issues.
+ * - `aiTurnEntity` (`ai_turns`): the log (calls, routes, what was said and answered), numbered
+ *   per context by `ai_turn_append`, counted by `ai_turn_stats` (view `ai_conversations`).
+ * - `aiTaskEntity` (`ai_tasks`): approval tasks.
+ * - `aiBotEntity` (`ai_bots`): per-bot settings, draft and published; the daily purge of the
+ *   turns older than the published `retentionDays`.
+ * - `aiFaqEntryEntity` (`ai_faq_entries`): faq entries (editor, crawl), each with its
+ *   `permission`, read filtered in SQL (`ai_faq_read`).
+ * - `aiReportEntity` (`ai_reports`): reports (contact form, problem, bug) and their replies.
+ * Idempotency keys are the framework's (`idempotency` table, `@donotdev/functions`). Every server
+ * function refuses any role but `service_role` from inside (`ai_assert_service_role`).
  *
  * Server-safe: no React, no window.
  *
- * @version 0.2.0
+ * @version 0.3.1
  * @since 0.3.3
  * @author AMBROISE PARK Consulting
  */
 
 import {
-  CHAT_AUDIENCES,
-  CHAT_CHANNELS,
-  CHAT_CLAIM,
-  CHAT_KNOWLEDGE,
-  CHAT_KNOWLEDGE_KINDS,
-  CHAT_LEVELS,
-  CHAT_RELEASES_TABLE,
+  AI_FAQ,
+  AI_FAQ_FEEDERS,
+  AI_LIMITS,
+  AI_REPORT_KINDS,
+  AI_STORAGE,
+  CHAT_RATINGS,
   defineEntity,
+  SERVER_ONLY_ACCESS,
+  UUID_PATTERN,
 } from '@donotdev/core';
+import type { RouterOutcome, TaskStatus } from '@donotdev/core';
 
-/**
- * Collections of the bot's entities, and the view on the turns (`CONVERSATIONS`, created by the
- * turns entity's `sql`: read as a report, never written).
- */
-export const CHATBOT_COLLECTIONS = {
-  DOCUMENTS: 'chatbot_documents',
-  RELEASES: CHAT_RELEASES_TABLE,
-  TURNS: 'chatbot_turns',
-  CONVERSATIONS: 'chatbot_conversations',
-  KNOWLEDGE: CHAT_KNOWLEDGE.TABLE,
-} as const;
-
-/**
- * Create rate limit of `chatbot_turns`, per caller (signed-in login, else client IP): one count
- * per turn row. 100 turns a minute is far above a person's pace (a click makes two turns) and
- * stops a script from filling the table. Over the limit the CRUD create rejects with
- * `ERROR_CODES.RATE_LIMIT_EXCEEDED` and the turn queue drops the batch.
- */
-export const CHATBOT_TURNS_RATE_LIMIT = { max: 100, windowSeconds: 60 } as const;
-
-/** Longest bot id, node id, role and tier name stored. */
+/** Longest bot id, capability name, account id and code stored. */
 const NAME_MAX = 120;
-/** Longest page path stored. */
-const PAGE_MAX = 300;
 /** Largest version, seq (9 digits). */
 const COUNT_MAX = 999_999_999;
-/** A conversation id: a UUID (the engine's `crypto.randomUUID()`). */
-const UUID_PATTERN =
-  '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$';
 
-/** i18n key of an entity field label (`ai` namespace). */
-const label = (field: string) => `ai:chatbotEntities.fields.${field}`;
+/** Select options of a field. Labels are the values: no screen renders these tables. */
+const options = (values: readonly string[]) => values.map((value) => ({ value, label: value }));
 
-/** Select options of a field, labels in the `ai` namespace. */
-const options = (field: string, values: readonly string[]) =>
-  values.map((value) => ({
-    value,
-    label: `ai:chatbotEntities.options.${field}.${value}`,
-  }));
-
-/** Field written by the bot (never in a form), shown to `visibility`. */
+/** A field shown to `visibility`: written by the server only (never in a form) unless `editable`. */
 const field = <
-  T extends 'text' | 'number' | 'map' | 'array' | 'timestamp' | 'boolean',
+  T extends 'text' | 'textarea' | 'number' | 'map' | 'array' | 'timestamp' | 'boolean',
 >(
   name: string,
   type: T,
   visibility: 'admin' | 'user' | 'guest',
-  validation?: Record<string, unknown>
+  validation?: Record<string, unknown>,
+  editable = false
 ) => ({
   name,
-  label: label(name),
+  label: name,
   type,
   visibility,
-  editable: false as const,
+  editable,
   ...(validation ? { validation } : {}),
 });
 
@@ -110,345 +76,536 @@ const name = (key: string, visibility: 'admin' | 'user' | 'guest', required = tr
     maxLength: NAME_MAX,
   });
 
-/** Select written by the bot. */
+/** Select written by the server only, unless `editable`. */
 const select = (
   key: string,
   values: readonly string[],
   visibility: 'admin' | 'user' | 'guest',
-  required = true
+  required = true,
+  editable = false
 ) => ({
   name: key,
-  label: label(key),
+  label: key,
   type: 'select' as const,
   visibility,
-  editable: false as const,
-  validation: { ...(required ? { required: true } : {}), options: options(key, values) },
+  editable,
+  validation: { ...(required ? { required: true } : {}), options: options(values) },
 });
 
 // =============================================================================
-// Documents
+// Capabilities (ai_*)
 // =============================================================================
 
+/** Task statuses (`TaskStatus`, MCP Tasks / A2A vocabulary). */
+const TASK_STATUSES = [
+  'working',
+  'input_required',
+  'completed',
+  'failed',
+  'cancelled',
+] as const satisfies readonly TaskStatus[];
+
+/** Turn kinds (`AITurn.kind`). */
+const AI_TURN_KINDS = ['call', 'route'] as const;
+
+/** Router outcomes (`RouterOutcome`). */
+const ROUTER_OUTCOMES = [
+  'clarify',
+  'offtopic',
+  'abuse',
+  'blocked',
+  'unavailable',
+] as const satisfies readonly RouterOutcome[];
+
+/** Result types (`CapabilityResult['resultType']`). */
+const RESULT_TYPES = ['complete', 'input_required', 'task'] as const;
+
+/** A UUID as Postgres reads it (guards every `::uuid` cast of a client-echoed id). */
+const UUID_SQL = `'${UUID_PATTERN}'`;
+
 /**
- * A bot's document (`ChatTreeDocument`): its tree, texts in every language, settings and host
- * contract. `status` `draft`: the editor's work in progress (one per bot, replaced on every
- * save); `available`: a published version (versions 1, 2, 3… per bot, written last at publish).
- * Admins only.
+ * The role guard of every server-only AI function: refuses any role but `service_role` from
+ * INSIDE the function (never `REVOKE EXECUTE`: Postgres 17.6 crashes when `authenticated` calls a
+ * function whose EXECUTE was revoked). Re-runnable; each entity's SQL carries it so any subset of
+ * the entities can be generated alone.
  */
-export const chatbotDocumentEntity = defineEntity({
-  name: 'ChatbotDocument',
-  collection: CHATBOT_COLLECTIONS.DOCUMENTS,
-  fields: {
-    tenantId: name('tenantId', 'admin'),
-    version: field('version', 'number', 'admin', {
-      required: true,
-      min: 0,
-      max: COUNT_MAX,
-    }),
-    document: field('document', 'map', 'admin', { required: true }),
-  },
-  access: { create: 'admin', read: 'admin', update: 'admin', delete: 'admin' },
-});
-
-// =============================================================================
-// Releases
-// =============================================================================
+const AI_ASSERT_SERVICE_ROLE_SQL = `
+CREATE OR REPLACE FUNCTION public.ai_assert_service_role()
+RETURNS void
+LANGUAGE plpgsql
+SET search_path = ''
+AS $fn$
+BEGIN
+  IF current_user IS DISTINCT FROM 'service_role' THEN
+    RAISE EXCEPTION 'ai_* functions are reserved to service_role (current role: %)', current_user
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+END;
+$fn$;
+`;
 
 /**
- * One published version of a bot, cut for one audience, in one language (`ChatRelease`):
- * what a visitor downloads (in the browser, on mount). `audience` is the cut's audience (the visitor's query
- * filters on it); `ruleRequired`, `ruleRole`, `ruleTier` are the audience's page-access rule copied
- * at publish (`public`: `ruleRequired` false, no role, no tier). Row access rule: a visitor reads
- * only the rows whose rule they pass, the check of `can.navigate` (generated row-level security;
- * admins read every row; a row without a rule, `ruleRequired` empty, only admins). Written by the
- * editor at publish (admins). Columns of an earlier model (`role`, `tier`) stay in the database,
- * unused.
- */
-export const chatbotReleaseEntity = defineEntity({
-  name: 'ChatbotRelease',
-  collection: CHATBOT_COLLECTIONS.RELEASES,
-  fields: {
-    tenantId: name('tenantId', 'guest'),
-    version: field('version', 'number', 'guest', {
-      required: true,
-      min: 1,
-      max: COUNT_MAX,
-    }),
-    audience: select('audience', CHAT_AUDIENCES, 'guest'),
-    ruleRequired: field('ruleRequired', 'boolean', 'admin', { required: true }),
-    ruleRole: name('ruleRole', 'admin', false),
-    ruleTier: name('ruleTier', 'admin', false),
-    language: field('language', 'text', 'guest', {
-      required: true,
-      minLength: 2,
-      maxLength: 35,
-    }),
-    namespace: name('namespace', 'guest'),
-    tree: field('tree', 'map', 'guest', { required: true }),
-    messages: field('messages', 'map', 'guest', { required: true }),
-    contract: field('contract', 'map', 'guest', { required: true }),
-    config: field('config', 'map', 'guest'),
-  },
-  access: {
-    create: 'admin',
-    read: 'guest',
-    update: 'admin',
-    delete: 'admin',
-    rowAuth: { required: 'ruleRequired', role: 'ruleRole', tier: 'ruleTier' },
-  },
-});
-
-// =============================================================================
-// Knowledge
-// =============================================================================
-
-/**
- * The bot's knowledge base (`ChatKnowledgeEntry`, owner 2026-12-08): one row per bot x language
- * x level x key, the level's rule copied in (`chatAudienceRule`): a caller reads only the levels
- * they reach (row access rule, like releases), admins every row. The `faq` function reads the
- * caller's rows with the caller's own client. Written only by the server's feeders (service role:
- * `createChatKnowledgeFunction`, `createChatCrawlFunction`); the CRUD write access is `super`, the
- * highest role (the framework has no server-only access level).
- */
-export const chatbotKnowledgeEntity = defineEntity({
-  name: 'ChatbotKnowledge',
-  collection: CHATBOT_COLLECTIONS.KNOWLEDGE,
-  fields: {
-    tenantId: name('tenantId', 'guest'),
-    language: field('language', 'text', 'guest', {
-      required: true,
-      minLength: 2,
-      maxLength: 35,
-    }),
-    audience: select('audience', CHAT_AUDIENCES, 'guest'),
-    ruleRequired: field('ruleRequired', 'boolean', 'admin', { required: true }),
-    ruleRole: name('ruleRole', 'admin', false),
-    ruleTier: name('ruleTier', 'admin', false),
-    kind: select('kind', CHAT_KNOWLEDGE_KINDS, 'guest'),
-    key: field('key', 'text', 'guest', {
-      required: true,
-      minLength: 1,
-      maxLength: CHAT_KNOWLEDGE.KEY_MAX,
-    }),
-    question: field('question', 'text', 'guest', {
-      required: true,
-      minLength: 1,
-      maxLength: CHAT_KNOWLEDGE.QUESTION_MAX,
-    }),
-    answer: field('answer', 'text', 'guest', {
-      required: true,
-      minLength: 1,
-      maxLength: CHAT_KNOWLEDGE.ANSWER_MAX,
-    }),
-    source: field('source', 'text', 'admin', {
-      required: true,
-      minLength: 1,
-      maxLength: CHAT_KNOWLEDGE.SOURCE_MAX,
-    }),
-    hash: field('hash', 'text', 'admin', { required: true, minLength: 64, maxLength: 64 }),
-    fetchedAt: field('fetchedAt', 'timestamp', 'admin', { required: true }),
-  },
-  uniqueKeys: [{ fields: ['tenantId', 'language', 'audience', 'key'] }],
-  access: {
-    create: 'super',
-    read: 'guest',
-    update: 'super',
-    delete: 'super',
-    rowAuth: { required: 'ruleRequired', role: 'ruleRole', tier: 'ruleTier' },
-  },
-});
-
-// =============================================================================
-// Turns
-// =============================================================================
-
-/** Turn values (core `CHAT_LEVELS`, `ChatActor`, `CHAT_CHANNELS`, `ChatEntry`, `ChatDevice`; audience: `CHAT_AUDIENCES`). */
-const TURN_LEVELS = Object.values(CHAT_LEVELS);
-const TURN_ACTORS = ['user', 'bot'] as const;
-const TURN_CHANNELS = Object.values(CHAT_CHANNELS);
-const TURN_ENTRIES = ['launcher', 'teaser', 'link'] as const;
-const TURN_DEVICES = ['phone', 'desktop'] as const;
-
-/**
- * SQL of `chatbot_turns` beyond its access (`Entity.sql`, re-runnable, after the table and its
- * policies):
+ * SQL of `ai_contexts` (`SECURITY INVOKER` functions, guarded: the server calls them with the
+ * service role):
  *
- * - **Account deletion.** `created_by_id` references `auth.users(id)` with `ON DELETE SET NULL`
- *   (`chatbot_turns_created_by_id_fkey`), so any account deletion (the framework's
- *   `deleteAccount`, the Supabase dashboard) keeps the person's turns and cuts their link to
- *   them. Added once (checked in `pg_constraint`), `NOT VALID`: turns of accounts deleted before
- *   it do not block it (they keep their dangling id); every new and updated row is checked. The
- *   database runs the set null as the table's owner, a trusted role for the audit trigger
- *   (`auditFieldsFunctionSql`): the emptied `created_by_id` is kept, not restored.
- * - **The visitor's reads.** Index `chatbot_turns_owner_idx` (account, bot, conversation; rows
- *   with an account only) under both reads of a signed-in visitor: their conversations and one
- *   conversation's turns.
- * - **Conversations view** (`chatbot_conversations`): one row per conversation (`conversation_id`,
- *   `tenant_id`, `created_by_id`, `started_at`, `last_at`, `audience` of its last turn, `opening`:
- *   the outputs of its first pick or typed text, `acted`: it has one). `security_invoker`: the
- *   turns' row-level security applies (a visitor sees their own conversations); select for
- *   `authenticated` only.
- * - **Sign-in claim** (`chatbot_claim_conversation(conversation, user)`): makes a guest
- *   conversation the account's. `SECURITY DEFINER` with an empty `search_path`, executable by
- *   `service_role` only (the claim function passes the account it verified). Refuses a missing
- *   account, returns false (nothing changed) when one of the conversation's turns belongs to
- *   another account, else sets `created_by_id` on its guest turns (no account, audience
- *   `public`) and returns true. Its rows are locked first: two claims never interleave. It runs
- *   as its owner, a trusted role for the audit trigger: the new `created_by_id` is kept.
+ * - `ai_context_open(bot, requested, subject, idle_seconds)` → context id. The requested context
+ *   is resumed when it is this bot's and the caller's, or adopted when it is a guest's still alive
+ *   (idle under `idle_seconds`) and the caller is signed in: the context becomes the account's. Anything else (unknown, another account's, an expired guest's, not a UUID)
+ *   gets a new context. One `UPDATE … RETURNING`: two tabs adopting at once cannot both win.
+ * - `ai_context_check(bot, context, subject, idle_seconds)` → whether the context is this bot's,
+ *   the caller's and alive (a guest's: idle under `idle_seconds`); touches it.
+ * - The acted index (bot, subject, `acted_at`): a signed-in visitor's latest conversation they
+ *   acted in, the one `ai/list` continues.
  */
-const TURNS_SQL = `
+const CONTEXTS_SQL = `${AI_ASSERT_SERVICE_ROLE_SQL}
+CREATE OR REPLACE FUNCTION public.${AI_STORAGE.CONTEXT_OPEN}(p_bot text, p_requested text, p_subject text, p_idle_seconds integer)
+RETURNS text
+LANGUAGE plpgsql
+SET search_path = ''
+AS $fn$
+DECLARE
+  v_id uuid;
+BEGIN
+  PERFORM public.ai_assert_service_role();
+  IF p_requested ~ ${UUID_SQL} THEN
+    UPDATE public."${AI_STORAGE.CONTEXTS}" SET subject = p_subject, seen_at = clock_timestamp()
+    WHERE id = p_requested::uuid
+      AND bot = p_bot
+      AND (subject = p_subject
+        OR (subject IS NULL AND seen_at > clock_timestamp() - make_interval(secs => p_idle_seconds)))
+    RETURNING id INTO v_id;
+    IF FOUND THEN
+      RETURN v_id::text;
+    END IF;
+  END IF;
+  INSERT INTO public."${AI_STORAGE.CONTEXTS}" (bot, subject, seen_at)
+  VALUES (p_bot, p_subject, clock_timestamp())
+  RETURNING id INTO v_id;
+  RETURN v_id::text;
+END;
+$fn$;
+
+CREATE OR REPLACE FUNCTION public.${AI_STORAGE.CONTEXT_CHECK}(p_bot text, p_context text, p_subject text, p_idle_seconds integer)
+RETURNS boolean
+LANGUAGE plpgsql
+SET search_path = ''
+AS $fn$
+BEGIN
+  PERFORM public.ai_assert_service_role();
+  IF p_context IS NULL OR p_context !~ ${UUID_SQL} THEN
+    RETURN false;
+  END IF;
+  UPDATE public."${AI_STORAGE.CONTEXTS}" SET seen_at = clock_timestamp()
+  WHERE id = p_context::uuid
+    AND bot = p_bot
+    AND subject IS NOT DISTINCT FROM p_subject
+    AND (subject IS NOT NULL OR seen_at > clock_timestamp() - make_interval(secs => p_idle_seconds));
+  RETURN FOUND;
+END;
+$fn$;
+
+CREATE INDEX IF NOT EXISTS ${AI_STORAGE.CONTEXTS}_acted_idx
+  ON public."${AI_STORAGE.CONTEXTS}" (bot, subject, acted_at DESC)
+  WHERE acted_at IS NOT NULL;
+`;
+
+/**
+ * A conversation context (`ai/list` issues it; every call checks it): the bot, its owner
+ * (`subject`: the account, null for a guest) and when it was last used (a guest's expires after
+ * `AI_LIMITS.GUEST_CONTEXT_IDLE_MS` idle) and when the visitor last acted in it (`actedAt`: a
+ * press, a typed text or « New »; null: only opened). Its id is the context id, a server-made UUID
+ * (high entropy: the guest's only proof). Server-only: the server uses the service role through
+ * `ai_context_open` / `ai_context_check`.
+ */
+export const aiContextEntity = defineEntity({
+  name: 'AIContext',
+  collection: AI_STORAGE.CONTEXTS,
+  fields: {
+    bot: name('bot', 'admin'),
+    subject: name('subject', 'admin', false),
+    seenAt: field('seenAt', 'timestamp', 'admin', { required: true }),
+    /** When the visitor last acted in it (`ai_turn_append`, « New »); null: only opened. */
+    actedAt: field('actedAt', 'timestamp', 'admin'),
+  },
+  access: SERVER_ONLY_ACCESS,
+  sql: CONTEXTS_SQL,
+});
+
+/**
+ * SQL of `ai_turns`:
+ *
+ * - **Account deletion** keeps the turns and empties `created_by_id` (foreign key on delete set
+ *   null, added once, `NOT VALID`).
+ * - **Keys**: unique (`context_id`, `seq`); the owner index (account, bot, context) under the
+ *   visitor's history; (bot, at) under the counts and the retention purge.
+ * - **`ai_turn_append(turn jsonb)`** → the turn's `seq`: the context's next number (the context
+ *   row is locked first, so two calls of one conversation never take the same seq; the unique key
+ *   refuses it anyway). A turn with a `message` is a message of the conversation, so the visitor
+ *   acted: the context's `acted_at` moves to the turn's time. Guarded (service role).
+ * - **`ai_turn_stats(bot, since)`** → jsonb: conversations, calls, routes, ratings, calls (and
+ *   non-200 answers) per capability, routes per router outcome. Guarded (service role).
+ * - **Conversations view** (`ai_conversations`): one row per context and owner (`started_at`,
+ *   `last_at`, `turns`, `routes`, `ratings_up`, `ratings_down`), `security_invoker` (the turns'
+ *   row-level security applies), no
+ *   API role granted: server-only like the turns.
+ */
+const AI_TURNS_SQL = `${AI_ASSERT_SERVICE_ROLE_SQL}
 DO $$
 BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM pg_constraint
-    WHERE conname = '${CHATBOT_COLLECTIONS.TURNS}_created_by_id_fkey'
-      AND conrelid = '"${CHATBOT_COLLECTIONS.TURNS}"'::regclass
+    WHERE conname = '${AI_STORAGE.TURNS}_created_by_id_fkey'
+      AND conrelid = '"${AI_STORAGE.TURNS}"'::regclass
   ) THEN
-    ALTER TABLE "${CHATBOT_COLLECTIONS.TURNS}"
-      ADD CONSTRAINT "${CHATBOT_COLLECTIONS.TURNS}_created_by_id_fkey"
+    ALTER TABLE "${AI_STORAGE.TURNS}"
+      ADD CONSTRAINT "${AI_STORAGE.TURNS}_created_by_id_fkey"
       FOREIGN KEY (created_by_id) REFERENCES auth.users (id) ON DELETE SET NULL NOT VALID;
   END IF;
 END $$;
 
-CREATE INDEX IF NOT EXISTS ${CHATBOT_COLLECTIONS.TURNS}_owner_idx
-  ON public."${CHATBOT_COLLECTIONS.TURNS}" (created_by_id, tenant_id, conversation_id)
+CREATE UNIQUE INDEX IF NOT EXISTS ${AI_STORAGE.TURNS}_context_seq_idx
+  ON public."${AI_STORAGE.TURNS}" (context_id, seq);
+
+CREATE INDEX IF NOT EXISTS ${AI_STORAGE.TURNS}_owner_idx
+  ON public."${AI_STORAGE.TURNS}" (created_by_id, bot, context_id)
   WHERE created_by_id IS NOT NULL;
 
-CREATE OR REPLACE VIEW public."${CHATBOT_COLLECTIONS.CONVERSATIONS}" WITH (security_invoker = true) AS
-SELECT
-  c.conversation_id,
-  c.tenant_id,
-  c.created_by_id,
-  c.started_at,
-  c.last_at,
-  c.audience,
-  c.opening,
-  c.opening IS NOT NULL AS acted
-FROM (
-  SELECT
-    t.conversation_id,
-    t.tenant_id,
-    t.created_by_id,
-    min(t.at) AS started_at,
-    max(t.at) AS last_at,
-    (array_agg(t.audience ORDER BY t.seq DESC))[1] AS audience,
-    (array_agg(t.outputs ORDER BY t.seq) FILTER (
-      WHERE t.actor = 'user' AND (t.input ? 'choiceId' OR t.input ? 'text')
-    ))[1] AS opening
-  FROM public."${CHATBOT_COLLECTIONS.TURNS}" t
-  GROUP BY t.conversation_id, t.tenant_id, t.created_by_id
-) c;
+CREATE INDEX IF NOT EXISTS ${AI_STORAGE.TURNS}_bot_at_idx
+  ON public."${AI_STORAGE.TURNS}" (bot, at);
 
-REVOKE ALL ON public."${CHATBOT_COLLECTIONS.CONVERSATIONS}" FROM PUBLIC, anon;
-GRANT SELECT ON public."${CHATBOT_COLLECTIONS.CONVERSATIONS}" TO authenticated;
-
-CREATE OR REPLACE FUNCTION public.${CHAT_CLAIM.SQL_FUNCTION}(p_conversation_id text, p_user_id uuid)
-RETURNS boolean
+CREATE OR REPLACE FUNCTION public.${AI_STORAGE.TURN_APPEND}(p_turn jsonb)
+RETURNS integer
 LANGUAGE plpgsql
-SECURITY DEFINER
 SET search_path = ''
 AS $fn$
+DECLARE
+  v_context text := p_turn->>'contextId';
+  v_message jsonb := nullif(p_turn->'message', 'null'::jsonb);
+  v_seq integer;
 BEGIN
-  IF p_user_id IS NULL THEN
-    RAISE EXCEPTION '${CHAT_CLAIM.SQL_FUNCTION}: no account' USING ERRCODE = 'insufficient_privilege';
+  PERFORM public.ai_assert_service_role();
+  PERFORM 1 FROM public."${AI_STORAGE.CONTEXTS}" WHERE id = v_context::uuid FOR UPDATE;
+  SELECT coalesce(max(seq), 0) + 1 INTO v_seq
+  FROM public."${AI_STORAGE.TURNS}" WHERE context_id = v_context;
+  INSERT INTO public."${AI_STORAGE.TURNS}" (
+    bot, context_id, seq, at, kind, capability, created_by_id, actor, language,
+    http_status, result_type, code, outcome, text, reply, message
+  ) VALUES (
+    p_turn->>'bot', v_context, v_seq, (p_turn->>'at')::timestamptz, p_turn->>'kind',
+    p_turn->>'capability', (p_turn->>'sub')::uuid, p_turn->>'actor', p_turn->>'language',
+    (p_turn->>'status')::numeric, p_turn->>'resultType', p_turn->>'code',
+    p_turn->>'outcome', p_turn->>'text', p_turn->>'reply', v_message
+  );
+  IF v_message IS NOT NULL THEN
+    UPDATE public."${AI_STORAGE.CONTEXTS}" SET acted_at = (p_turn->>'at')::timestamptz
+    WHERE id = v_context::uuid;
   END IF;
-  PERFORM 1 FROM public."${CHATBOT_COLLECTIONS.TURNS}" WHERE conversation_id = p_conversation_id FOR UPDATE;
-  IF EXISTS (
-    SELECT 1 FROM public."${CHATBOT_COLLECTIONS.TURNS}"
-    WHERE conversation_id = p_conversation_id
-      AND created_by_id IS NOT NULL
-      AND created_by_id <> p_user_id
-  ) THEN
-    RETURN false;
-  END IF;
-  UPDATE public."${CHATBOT_COLLECTIONS.TURNS}" SET created_by_id = p_user_id
-  WHERE conversation_id = p_conversation_id
-    AND created_by_id IS NULL
-    AND audience = 'public';
-  RETURN true;
+  RETURN v_seq;
 END;
 $fn$;
 
-REVOKE ALL ON FUNCTION public.${CHAT_CLAIM.SQL_FUNCTION}(text, uuid) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.${CHAT_CLAIM.SQL_FUNCTION}(text, uuid) TO service_role;
+CREATE OR REPLACE VIEW public."${AI_STORAGE.CONVERSATIONS}" WITH (security_invoker = true) AS
+SELECT
+  t.context_id,
+  t.bot,
+  t.created_by_id,
+  min(t.at) AS started_at,
+  max(t.at) AS last_at,
+  count(*) AS turns,
+  count(*) FILTER (WHERE t.kind = 'route') AS routes,
+  count(*) FILTER (WHERE t.rating = 'up') AS ratings_up,
+  count(*) FILTER (WHERE t.rating = 'down') AS ratings_down
+FROM public."${AI_STORAGE.TURNS}" t
+GROUP BY t.context_id, t.bot, t.created_by_id;
+
+REVOKE ALL ON public."${AI_STORAGE.CONVERSATIONS}" FROM PUBLIC, anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.${AI_STORAGE.TURN_STATS}(p_bot text, p_since timestamptz)
+RETURNS jsonb
+LANGUAGE plpgsql
+SET search_path = ''
+AS $fn$
+BEGIN
+  PERFORM public.ai_assert_service_role();
+  RETURN (
+    WITH t AS (
+      SELECT * FROM public."${AI_STORAGE.TURNS}" WHERE bot = p_bot AND at >= p_since
+    )
+    SELECT jsonb_build_object(
+      'conversations', (SELECT count(DISTINCT context_id) FROM t),
+      'calls', (SELECT count(*) FROM t WHERE kind = 'call'),
+      'routes', (SELECT count(*) FROM t WHERE kind = 'route'),
+      'ratingsUp', (SELECT count(*) FROM t WHERE rating = 'up'),
+      'ratingsDown', (SELECT count(*) FROM t WHERE rating = 'down'),
+      'capabilities', coalesce((
+        SELECT jsonb_agg(jsonb_build_object('capability', c.capability, 'calls', c.calls, 'errors', c.errors) ORDER BY c.calls DESC)
+        FROM (
+          SELECT capability, count(*) AS calls, count(*) FILTER (WHERE http_status <> 200) AS errors
+          FROM t WHERE kind = 'call' GROUP BY capability
+        ) c
+      ), '[]'::jsonb),
+      'outcomes', coalesce((
+        SELECT jsonb_agg(jsonb_build_object('outcome', o.outcome, 'count', o.n) ORDER BY o.n DESC)
+        FROM (SELECT outcome, count(*) AS n FROM t WHERE outcome IS NOT NULL GROUP BY outcome) o
+      ), '[]'::jsonb)
+    )
+  );
+END;
+$fn$;
 `;
 
 /**
- * A turn field: written once by the bot when it creates the turn (guests included), never
- * changed afterwards (`editable: 'create-only'`: the generated editable guard refuses a
- * change below admin; `editable: false` would refuse the guest's insert).
+ * One logged exchange of the capabilities (`AITurn`): a call (capability, HTTP status, result type
+ * or error code) or a routed typed text (the capability or router outcome), with what the visitor
+ * said (`text`), what the bot answered (`reply`) and what the server sent back (`message`).
+ * Server-only: written by `ai_turn_append` (which numbers it in its context); admins read it
+ * through `conversation` / `stats`, a signed-in visitor their own through `history` and `ai/list`
+ * (their conversation rebuilt from `message`). The agent acting for the user is `actor`.
  */
-const turn = <F extends object>(f: F) => ({ ...f, editable: 'create-only' as const });
-
-/**
- * One step of a conversation (`ChatTurnRow`): what the visitor clicked, typed or rated, or what
- * the bot answered, its level, node, cost and tree version, plus the page, language and audience
- * of the release, and how the chat was opened. Anyone creates (guests included, rate
- * limited per caller; the login is the session's, `createdById`); admins read every row, and
- * the admin statistics compute the conversations from the turns. A signed-in visitor reads the
- * rows they created (`ownership`, the database's owner read): their conversations, from the
- * fields marked `user` (tenant, conversation, seq, time, actor, node, input, outputs, version,
- * language); the rest stays for admins. Only admins delete turns: a visitor cannot erase what
- * they wrote (evidence of abuse; turns are kept for research). Deleting an account keeps its
- * turns and empties `created_by_id` (`sql`: foreign key to `auth.users`, on delete set null): a
- * turn with no `createdById` and audience `customer`, `pro` or `staff` is a since-deleted
- * account's; with `public`, a guest's (or a since-deleted account's that was on the public
- * release). Text the visitor typed (`input.text`) may still identify them. The key of a turn is (conversationId,
- * seq), a database unique index (`uniqueKeys`, generated as `<table>_<columns>_unique`): a
- * duplicate is refused (`already-exists`); the bot reads the stored turn back to tell a retried
- * batch's (saved) from another device's (a conflict). `sql`: the account-deletion key, the
- * owner index, the conversations view and the sign-in claim function (see `TURNS_SQL`). Columns of an
- * earlier model (`role`, `tier`) stay in the database, unread and unwritten.
- */
-export const chatbotTurnEntity = defineEntity({
-  name: 'ChatbotTurn',
-  collection: CHATBOT_COLLECTIONS.TURNS,
+export const aiTurnEntity = defineEntity({
+  name: 'AITurn',
+  collection: AI_STORAGE.TURNS,
   defaultSort: { field: 'at', direction: 'desc' },
-  listFields: ['at', 'actor', 'level', 'nodeId'],
-  ownership: { ownerFields: ['createdById'] },
+  listFields: ['at', 'kind', 'capability', 'outcome'],
   fields: {
-    tenantId: turn(name('tenantId', 'user')),
-    conversationId: turn(field('conversationId', 'text', 'user', {
-      required: true,
-      pattern: UUID_PATTERN,
-    })),
-    treeVersion: turn(field('treeVersion', 'number', 'user', {
-      min: 0,
-      max: COUNT_MAX,
-    })),
-    seq: turn(field('seq', 'number', 'user', {
-      required: true,
-      min: 1,
-      max: COUNT_MAX,
-    })),
-    at: turn(field('at', 'timestamp', 'user', { required: true })),
-    channel: turn(select('channel', TURN_CHANNELS, 'admin')),
-    actor: turn(select('actor', TURN_ACTORS, 'user')),
-    nodeId: turn(name('nodeId', 'user')),
-    level: turn(select('level', TURN_LEVELS, 'admin')),
-    input: turn(field('input', 'map', 'user')),
-    outputs: turn(field('outputs', 'array', 'user')),
-    cost: turn(field('cost', 'map', 'admin')),
-    ended: turn(field('ended', 'boolean', 'admin')),
-    page: turn(field('page', 'text', 'admin', { maxLength: PAGE_MAX })),
-    language: turn(field('language', 'text', 'user', {
-      minLength: 2,
-      maxLength: 35,
-    })),
-    audience: turn(select('audience', CHAT_AUDIENCES, 'admin', false)),
-    entry: turn(select('entry', TURN_ENTRIES, 'admin', false)),
-    device: turn(select('device', TURN_DEVICES, 'admin', false)),
+    bot: name('bot', 'user'),
+    contextId: field('contextId', 'text', 'user', { required: true, pattern: UUID_PATTERN }),
+    seq: field('seq', 'number', 'user', { required: true, min: 1, max: COUNT_MAX }),
+    at: field('at', 'timestamp', 'user', { required: true }),
+    kind: select('kind', AI_TURN_KINDS, 'user'),
+    capability: name('capability', 'user', false),
+    actor: name('actor', 'admin', false),
+    language: field('language', 'text', 'user', { minLength: 2, maxLength: 35 }),
+    httpStatus: field('httpStatus', 'number', 'admin', { required: true, min: 100, max: 599 }),
+    resultType: select('resultType', RESULT_TYPES, 'user', false),
+    code: name('code', 'admin', false),
+    outcome: select('outcome', ROUTER_OUTCOMES, 'user', false),
+    /** The caller's 👍 / 👎 on this turn (built-in `rate`). */
+    rating: select('rating', CHAT_RATINGS, 'user', false),
+    /** What the visitor said: the typed text, or the pressed button's label. */
+    text: field('text', 'textarea', 'user'),
+    /** What the bot answered in words. */
+    reply: field('reply', 'textarea', 'user'),
+    /**
+     * What the server sent back, as sent (`ChatTurnMessage`: a call's result or error body, a
+     * route's result); null for the widget's own calls (a rating, reading History).
+     */
+    message: field('message', 'map', 'user'),
   },
-  uniqueKeys: [{ fields: ['conversationId', 'seq'], findOrCreate: true }],
-  access: { create: 'guest', read: 'admin', update: 'admin', delete: 'admin' },
-  rateLimit: { create: CHATBOT_TURNS_RATE_LIMIT },
-  sql: TURNS_SQL,
+  access: SERVER_ONLY_ACCESS,
+  sql: AI_TURNS_SQL,
 });
 
-/** The bot's entities, in creation order (documents, releases, knowledge, turns). */
-export const chatbotEntities = [
-  chatbotDocumentEntity,
-  chatbotReleaseEntity,
-  chatbotKnowledgeEntity,
-  chatbotTurnEntity,
-] as const;
+/**
+ * An approval task (`AITask`): a manual-approval capability's validated input waiting for an
+ * approver. Its id is the task id; `taskStatus` moves by compare-and-set only (the server's
+ * `UPDATE … WHERE task_status = <from>`); past `expiresAt` a `working` task reads as `failed`.
+ * Server-only: approvers see the tasks through `approvals` and settle them through `approve` /
+ * `refuse`.
+ */
+export const aiTaskEntity = defineEntity({
+  name: 'AITask',
+  collection: AI_STORAGE.TASKS,
+  fields: {
+    bot: name('bot', 'admin'),
+    capability: name('capability', 'admin'),
+    contextId: field('contextId', 'text', 'admin', { required: true, pattern: UUID_PATTERN }),
+    requester: field('requester', 'map', 'admin', { required: true }),
+    input: field('input', 'map', 'admin', { required: true }),
+    language: field('language', 'text', 'admin', { required: true, minLength: 2, maxLength: 35 }),
+    taskStatus: select('taskStatus', TASK_STATUSES, 'admin'),
+    expiresAt: field('expiresAt', 'timestamp', 'admin', { required: true }),
+  },
+  access: SERVER_ONLY_ACCESS,
+});
+
+/**
+ * SQL of `ai_bots`: the daily purge (pg_cron `ai-turns-retention`, 02:15 UTC, the framework's
+ * cleanup jobs pattern) of the turns older than their bot's published `retentionDays`; a bot
+ * without one keeps its turns. Re-runnable (`cron.schedule` replaces a job of the same name).
+ */
+const BOTS_SQL = `
+CREATE EXTENSION IF NOT EXISTS pg_cron;
+
+SELECT cron.schedule(
+  'ai-turns-retention',
+  '15 2 * * *',
+  $cron$DELETE FROM public."${AI_STORAGE.TURNS}" t
+    USING public."${AI_STORAGE.BOTS}" b
+    WHERE b.bot = t.bot
+      AND jsonb_typeof(b.published->'retentionDays') = 'number'
+      AND t.at < now() - make_interval(days => (b.published->>'retentionDays')::integer)$cron$
+);
+`;
+
+/**
+ * A bot's settings (`BotSettings`: capabilities turned off, approval mode per capability, text
+ * overrides per language, turn retention): the editor's `draft`, and `published`, what the server
+ * applies (copied from the draft at publish). One row per bot. Server-only: admins edit through
+ * `botSettings` / `botSettingsSave` / `botSettingsPublish`; the server reads `published` (no row,
+ * or never published: everything on, automatic approval, no overrides, turns kept).
+ */
+export const aiBotEntity = defineEntity({
+  name: 'AIBot',
+  collection: AI_STORAGE.BOTS,
+  fields: {
+    bot: name('bot', 'admin'),
+    draft: field('draft', 'map', 'admin', { required: true }),
+    published: field('published', 'map', 'admin'),
+    publishedAt: field('publishedAt', 'timestamp', 'admin'),
+  },
+  uniqueKeys: [{ fields: ['bot'] }],
+  access: SERVER_ONLY_ACCESS,
+  sql: BOTS_SQL,
+});
+
+/**
+ * SQL of `ai_faq_entries` (guarded functions, the server calls them with the service role):
+ *
+ * - `feeder` defaults to `editor` (`faqEntrySave`); one row per bot, language and key
+ *   (plain unique index: the sync's `ON CONFLICT` target).
+ * - `ai_faq_read(bot, language, permissions, key, limit)` → the entries whose `permission` is null
+ *   or one of `permissions` (the caller's, resolved on the server): content filtered in SQL, a row
+ *   the caller may not read never leaves the database (V2 section 3).
+ * - `ai_faq_sync(bot, feeder, rows)` → `{ written, unchanged, deleted }`: replaces one feeder's
+ *   whole set in one transaction (rows of that feeder missing from `rows` deleted, new ones
+ *   inserted, changed hashes updated); refuses a row whose identity belongs to another feeder.
+ */
+const FAQ_SQL = `${AI_ASSERT_SERVICE_ROLE_SQL}
+ALTER TABLE public."${AI_STORAGE.FAQ}" ALTER COLUMN feeder SET DEFAULT 'editor';
+
+CREATE UNIQUE INDEX IF NOT EXISTS ${AI_STORAGE.FAQ}_identity_idx
+  ON public."${AI_STORAGE.FAQ}" (bot, language, key);
+
+CREATE OR REPLACE FUNCTION public.${AI_STORAGE.FAQ_READ}(p_bot text, p_language text, p_permissions text[], p_key text, p_limit integer)
+RETURNS TABLE (key text, question text, answer text, actions jsonb)
+LANGUAGE plpgsql
+SET search_path = ''
+AS $fn$
+BEGIN
+  PERFORM public.ai_assert_service_role();
+  RETURN QUERY
+  SELECT e.key, e.question, e.answer, coalesce(e.actions, '[]'::jsonb)
+  FROM public."${AI_STORAGE.FAQ}" e
+  WHERE e.bot = p_bot
+    AND e.language = p_language
+    AND (e.permission IS NULL OR e.permission = ANY (p_permissions))
+    AND (p_key IS NULL OR e.key = p_key)
+  ORDER BY e.key
+  LIMIT p_limit;
+END;
+$fn$;
+
+CREATE OR REPLACE FUNCTION public.${AI_STORAGE.FAQ_SYNC}(p_bot text, p_feeder text, p_rows jsonb)
+RETURNS jsonb
+LANGUAGE plpgsql
+SET search_path = ''
+AS $fn$
+DECLARE
+  v_written integer;
+  v_deleted integer;
+BEGIN
+  PERFORM public.ai_assert_service_role();
+  IF p_feeder IS DISTINCT FROM 'crawl' THEN
+    RAISE EXCEPTION 'ai_faq_sync: feeder % is not crawl', p_feeder;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM public."${AI_STORAGE.FAQ}" e
+    JOIN jsonb_to_recordset(p_rows) AS r(language text, key text)
+      ON e.language = r.language AND e.key = r.key
+    WHERE e.bot = p_bot AND e.feeder IS DISTINCT FROM p_feeder
+  ) THEN
+    RAISE EXCEPTION 'ai_faq_sync: an entry key of % belongs to another feeder', p_feeder
+      USING ERRCODE = 'unique_violation';
+  END IF;
+  WITH gone AS (
+    DELETE FROM public."${AI_STORAGE.FAQ}" e
+    WHERE e.bot = p_bot AND e.feeder = p_feeder
+      AND NOT EXISTS (
+        SELECT 1 FROM jsonb_to_recordset(p_rows) AS r(language text, key text)
+        WHERE r.language = e.language AND r.key = e.key
+      )
+    RETURNING 1
+  )
+  SELECT count(*) INTO v_deleted FROM gone;
+  WITH written AS (
+    INSERT INTO public."${AI_STORAGE.FAQ}" AS e
+      (bot, feeder, language, key, question, answer, permission, actions, source, hash)
+    SELECT p_bot, p_feeder, r.language, r.key, r.question, r.answer, r.permission,
+      coalesce(r.actions, '[]'::jsonb), r.source, r.hash
+    FROM jsonb_to_recordset(p_rows) AS r(language text, key text, question text, answer text,
+      permission text, actions jsonb, source text, hash text)
+    ON CONFLICT (bot, language, key) DO UPDATE
+      SET question = EXCLUDED.question, answer = EXCLUDED.answer, permission = EXCLUDED.permission,
+          actions = EXCLUDED.actions, source = EXCLUDED.source, hash = EXCLUDED.hash
+      WHERE e.hash IS DISTINCT FROM EXCLUDED.hash
+    RETURNING 1
+  )
+  SELECT count(*) INTO v_written FROM written;
+  RETURN jsonb_build_object(
+    'written', v_written,
+    'unchanged', jsonb_array_length(p_rows) - v_written,
+    'deleted', v_deleted
+  );
+END;
+$fn$;
+`;
+
+/**
+ * A faq entry (`FaqRow`): a question, its answer and follow-up actions (other entries,
+ * capabilities: a guided tour), per bot and language, readable by callers holding `permission`
+ * (null: everyone). Server-only. Written by its feeder: the editor (`faqEntrySave` /
+ * `faqEntryDelete`), or the built-in `faqSync` (`crawl`, `ai_faq_sync`). The `faq` built-in
+ * reads it through `ai_faq_read`, filtered on the caller's permissions.
+ */
+export const aiFaqEntryEntity = defineEntity({
+  name: 'AIFaqEntry',
+  collection: AI_STORAGE.FAQ,
+  listFields: ['language', 'key', 'question', 'permission', 'feeder'],
+  fields: {
+    bot: field('bot', 'text', 'admin', { required: true, minLength: 1, maxLength: NAME_MAX }, true),
+    feeder: select('feeder', AI_FAQ_FEEDERS, 'admin', false),
+    language: field('language', 'text', 'admin', { required: true, minLength: 2, maxLength: 35 }, true),
+    key: field('key', 'text', 'admin', { required: true, minLength: 1, maxLength: AI_FAQ.KEY_MAX }, true),
+    question: field('question', 'text', 'admin', { required: true, minLength: 1, maxLength: AI_FAQ.QUESTION_MAX }, true),
+    answer: field('answer', 'textarea', 'admin', { required: true, minLength: 1, maxLength: AI_FAQ.ANSWER_MAX }, true),
+    permission: field('permission', 'text', 'admin', { minLength: 1, maxLength: NAME_MAX }, true),
+    actions: field('actions', 'array', 'admin', undefined, true),
+    source: field('source', 'text', 'admin', { minLength: 1, maxLength: AI_FAQ.SOURCE_MAX }),
+    hash: field('hash', 'text', 'admin', { minLength: 64, maxLength: 64 }),
+  },
+  access: SERVER_ONLY_ACCESS,
+  sql: FAQ_SQL,
+});
+
+/** Report statuses: filed, or answered through `reportReply`. */
+const REPORT_STATUSES = ['open', 'replied'] as const;
+
+/**
+ * A report (`AIReport`) filed by the built-ins `contact` (form), `problem` and `bug`: who sent it
+ * (`subject`, null for a guest; the context), the visitor's text and what the built-in collected
+ * (e-mail, purchase, page, app version). Server-only: the built-ins file it; admins read the inbox
+ * through `reports` and answer through `reportReply` (mails the reply and records it).
+ */
+export const aiReportEntity = defineEntity({
+  name: 'AIReport',
+  collection: AI_STORAGE.REPORTS,
+  defaultSort: { field: 'createdAt', direction: 'desc' },
+  listFields: ['kind', 'reportStatus', 'email', 'purchase'],
+  fields: {
+    bot: name('bot', 'admin'),
+    kind: select('kind', AI_REPORT_KINDS, 'admin'),
+    contextId: field('contextId', 'text', 'admin', { required: true, pattern: UUID_PATTERN }),
+    subject: name('subject', 'admin', false),
+    language: field('language', 'text', 'admin', { required: true, minLength: 2, maxLength: 35 }),
+    email: field('email', 'text', 'admin', { minLength: 3, maxLength: 320 }),
+    text: field('text', 'textarea', 'admin', { required: true, minLength: 1, maxLength: AI_LIMITS.REPORT_TEXT_MAX }),
+    purchase: field('purchase', 'text', 'admin', { minLength: 1, maxLength: 200 }),
+    page: field('page', 'text', 'admin', { minLength: 1, maxLength: AI_LIMITS.PAGE_MAX }),
+    appVersion: field('appVersion', 'text', 'admin', { minLength: 1, maxLength: 64 }),
+    reportStatus: select('reportStatus', REPORT_STATUSES, 'admin', true, true),
+    reply: field('reply', 'textarea', 'admin', { minLength: 1, maxLength: AI_LIMITS.REPORT_TEXT_MAX }, true),
+    repliedAt: field('repliedAt', 'timestamp', 'admin'),
+  },
+  access: SERVER_ONLY_ACCESS,
+});

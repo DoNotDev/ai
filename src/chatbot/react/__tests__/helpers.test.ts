@@ -1,90 +1,46 @@
 import { describe, expect, it } from 'vitest';
 import { BREAKPOINT_THRESHOLDS } from '@donotdev/core';
+import type { ChatMessage } from '@donotdev/core';
 
-import type { ChatEngineState, ChatMessage } from '../../types';
 import {
   CHAT_PACE,
   COMPACT_QUERY,
+  buildTranscript,
+  getAnnouncement,
+  getChoicePicks,
+  getMessageLayouts,
   getPaceDelay,
   getRevealTimes,
   getShownCount,
-  getActiveMessageId,
-  getChoicePicks,
-  getAnnouncement,
-  isWelcomeState,
-  sameFacts,
-  splitLinks,
-  buildTranscript,
-  getChoiceLayout,
-  getMessageLayouts,
   getTicks,
+  splitLinks,
+  textsOf,
   transcriptFileName,
 } from '../helpers';
 
 const msg = (
   id: string,
   actor: 'bot' | 'user',
-  nodeId: string,
-  outputs: ChatMessage['outputs'] = []
-): ChatMessage => ({ id, actor, nodeId, outputs, at: '2026-01-01T00:00:00Z' });
+  over: Partial<ChatMessage> = {}
+): ChatMessage => ({ id, actor, at: '2026-01-01T00:00:00Z', ...over });
 
-const stateOf = (over: Partial<ChatEngineState>): ChatEngineState => ({
-  status: 'waiting',
-  messages: [],
-  currentNodeId: null,
-  answers: {},
-  canType: false,
-  conversationId: 'c1',
-  ...over,
-});
-
-describe('getActiveMessageId', () => {
-  const messages = [
-    msg('1', 'bot', 'menu'),
-    msg('2', 'user', 'menu'),
-    msg('3', 'bot', 'menu'),
-  ];
-  it('picks the last bot message of the current node while waiting', () => {
-    expect(
-      getActiveMessageId(stateOf({ messages, currentNodeId: 'menu' }))
-    ).toBe('3');
-  });
-  it('is null when not waiting', () => {
-    expect(
-      getActiveMessageId(
-        stateOf({ messages, currentNodeId: 'menu', status: 'running' })
-      )
-    ).toBeNull();
-    expect(getActiveMessageId(stateOf({ messages }))).toBeNull();
+describe('textsOf', () => {
+  it("the message's text, then its content's; empty ones left out", () => {
+    expect(textsOf(msg('a', 'bot', { text: 'Hi', content: { text: 'Here' } }))).toEqual(['Hi', 'Here']);
+    expect(textsOf(msg('b', 'bot', { text: '', content: { cards: { kind: 'p', items: [] } } }))).toEqual([]);
   });
 });
 
 describe('getAnnouncement', () => {
-  const text = (key: string) => ({ type: 'text' as const, text: { key } });
-  const messages = [
-    msg('1', 'bot', 'a', [text('old')]),
-    msg('2', 'user', 'a'),
-    msg('3', 'bot', 'b', [text('one')]),
-    msg('4', 'bot', 'c', [text('two')]),
-  ];
-  it('announces bot texts since the last user message once the node finished', () => {
-    expect(getAnnouncement(messages, 'waiting')).toEqual({
-      id: '4',
-      texts: [{ key: 'one' }, { key: 'two' }],
-    });
-  });
-  it('is silent while running, idle or when the last message is the visitor', () => {
-    expect(getAnnouncement(messages, 'running')).toBeNull();
-    expect(getAnnouncement(messages, 'idle')).toBeNull();
-    expect(getAnnouncement(messages.slice(0, 2), 'waiting')).toBeNull();
-  });
-});
+  const messages = [msg('u', 'user', { text: 'hi' }), msg('b1', 'bot', { text: 'one' }), msg('b2', 'bot', { text: 'two' })];
 
-describe('facts comparison', () => {
-  it('compares by value', () => {
-    expect(sameFacts({ a: 1, b: null }, { a: 1, b: null })).toBe(true);
-    expect(sameFacts({ a: 1 }, { a: 2 })).toBe(false);
-    expect(sameFacts({ a: 1 }, { a: 1, b: 2 })).toBe(false);
+  it('announces the bot texts since the last visitor message', () => {
+    expect(getAnnouncement(messages, false)).toEqual({ id: 'b2', texts: ['one', 'two'] });
+  });
+
+  it('is silent while the bot types or when the visitor spoke last', () => {
+    expect(getAnnouncement(messages, true)).toBeNull();
+    expect(getAnnouncement(messages.slice(0, 1), false)).toBeNull();
   });
 });
 
@@ -102,42 +58,38 @@ describe('splitLinks', () => {
 });
 
 describe('buildTranscript', () => {
-  const tt = (text: { key: string }) => `<${text.key}>`;
-  const labels = { tt, botName: 'Bot', youName: 'You', results: (n: number) => `${n} results`, time: () => '10:00' };
+  const labels = { botName: 'Bot', youName: 'You', results: (n: number) => `${n} results`, time: () => '10:00' };
 
-  it('one line per text, typed message and result list', () => {
+  it('one line per text, press and typed message, a count line per result list', () => {
     const messages: ChatMessage[] = [
-      { id: '1', actor: 'bot', nodeId: 'menu', at: 'a', outputs: [{ type: 'text', text: { key: 'hi' } }, { type: 'choices', nodeId: 'menu', choices: [] }] },
-      { id: '2', actor: 'user', nodeId: 'menu', at: 'b', outputs: [{ type: 'userText', value: 'dry skin' }] },
-      { id: '5', actor: 'bot', nodeId: 'res', at: 'e', outputs: [{ type: 'cards', kind: 'product', items: [{}, {}] }, { type: 'action', action: 'x' }] },
+      msg('1', 'bot', { text: 'Hi' }),
+      msg('2', 'user', { text: 'dry skin' }),
+      msg('3', 'bot', { content: { text: 'Found', cards: { kind: 'product', items: [{}, {}] } } }),
+      msg('4', 'bot', { actions: [{ name: 'openCart' }] }),
     ];
     expect(buildTranscript(messages, labels).split('\n')).toEqual([
-      '[10:00] Bot: <hi>',
+      '[10:00] Bot: Hi',
       '[10:00] You: dry skin',
+      '[10:00] Bot: Found',
       '[10:00] Bot: 2 results',
     ]);
   });
 });
 
 describe('WhatsApp transcript layout', () => {
-  const text = (key: string) => [{ type: 'text' as const, text: { key } }];
-  const at = (iso: string, m: ChatMessage): ChatMessage => ({ ...m, at: iso });
-
-  it('groups consecutive messages of one sender; a new sender starts a group; no day pills', () => {
+  it('groups consecutive messages of one sender; buttons alone are a menu, an empty message nothing', () => {
     const messages = [
-      at('2026-11-29T10:00:00', msg('1', 'bot', 'a', text('hi'))),
-      at('2026-11-30T10:00:00', msg('2', 'bot', 'a', text('menu'))),
-      at('2026-11-30T10:00:01', msg('3', 'bot', 'b', text('more'))),
-      // An action alone shows nothing: no layout, the group goes on through it.
-      at('2026-11-30T10:00:02', msg('4', 'bot', 'c', [{ type: 'action', action: 'open' }])),
-      at('2026-11-30T10:00:03', msg('5', 'bot', 'd', text('after'))),
-      at('2026-11-30T10:01:00', msg('6', 'user', 'd', text('pick'))),
-      at('2026-11-30T10:01:01', msg('7', 'user', 'd', [{ type: 'userText', value: 'typed' }])),
-      at('2026-11-30T10:02:00', msg('8', 'bot', 'e', text('answer'))),
+      msg('1', 'bot', { text: 'hi' }),
+      msg('2', 'bot', { text: 'menu' }),
+      // Nothing to show: no layout, the group goes on through it.
+      msg('3', 'bot', {}),
+      msg('4', 'bot', { actions: [{ name: 'contact' }] }),
+      msg('5', 'user', { text: 'pick' }),
+      msg('6', 'user', { text: 'typed' }),
+      msg('7', 'bot', { error: 'network' }),
     ];
     expect(getMessageLayouts(messages)).toEqual([
       { groupStart: true },
-      { groupStart: false },
       { groupStart: false },
       null,
       { groupStart: false },
@@ -147,80 +99,35 @@ describe('WhatsApp transcript layout', () => {
     ]);
   });
 
-  it('ticks: clock until saved, one tick saved, two once a bot message with content follows', () => {
-    const user = { ...msg('u', 'user', 'a', text('pick')), saved: true as const };
-    const pending = msg('p', 'bot', 'b', [{ type: 'pending' }]);
-    const answer = msg('b', 'bot', 'b', text('answer'));
-    expect(getTicks([msg('u', 'user', 'a', text('pick'))], 0)).toBe('pending');
-    expect(getTicks([msg('u', 'user', 'a', text('pick')), answer], 0)).toBe('pending');
-    expect(getTicks([user], 0)).toBe('saved');
-    expect(getTicks([user, pending], 0)).toBe('saved');
-    expect(getTicks([user, pending, answer], 0)).toBe('answered');
+  it("a completed write's result shows (« Anything else? ») even without a text or buttons of its own", () => {
+    expect(getMessageLayouts([msg('w', 'bot', { followUp: true })])).toEqual([{ groupStart: true }]);
   });
 
-  it('up to three choices are reply buttons, more a list', () => {
-    expect([1, 3, 4, 10, 11].map(getChoiceLayout)).toEqual(['buttons', 'buttons', 'list', 'list', 'list']);
-  });
-
-});
-
-describe('getChoicePicks', () => {
-  const choices = (nodeId: string, ids: string[]) => [
-    { type: 'choices' as const, nodeId, choices: ids.map((id) => ({ id, label: { key: id } })) },
-  ];
-  const pick = (id: string, nodeId: string, choiceId: string): ChatMessage => ({
-    ...msg(id, 'user', nodeId, [{ type: 'text', text: { key: choiceId } }]),
-    choiceId,
-  });
-
-  it('marks each pick on the latest earlier message of its menu that showed it', () => {
-    const first = msg('m1', 'bot', 'menu', choices('menu', ['a', 'b']));
-    const again = msg('m2', 'bot', 'menu', choices('menu', ['a']));
-    const picks = getChoicePicks([first, pick('p1', 'menu', 'b'), again, pick('p2', 'menu', 'a'), pick('p3', 'menu', 'b')]);
-    expect(picks.get('m1')).toBe('b');
-    expect(picks.get('m2')).toBe('a');
-  });
-
-  it('keeps only the latest pick of a menu (W4: « Change answer », never two ticks)', () => {
-    const menu = msg('m1', 'bot', 'menu', choices('menu', ['yes', 'no']));
-    const picks = getChoicePicks([menu, pick('p1', 'menu', 'yes'), msg('b1', 'bot', 'pro'), pick('p2', 'menu', 'no')]);
-    expect(picks.get('m1')).toBe('no');
-    expect(picks.size).toBe(1);
-  });
-
-  it('a pick naming its menu message (menuMessageId) marks that copy, not the latest copy of the node', () => {
-    const first = msg('m1', 'bot', 'menu', choices('menu', ['yes', 'no']));
-    const second = msg('m2', 'bot', 'menu', choices('menu', ['yes', 'no']));
-    const picks = getChoicePicks([
-      first,
-      { ...pick('p1', 'menu', 'yes'), menuMessageId: 'm1' },
-      second,
-      { ...pick('p2', 'menu', 'no'), menuMessageId: 'm1' },
+  it('a live part shows (a summary, a step, buttons on offer), even without a text of its own', () => {
+    expect(getMessageLayouts([msg('s', 'bot', { live: { summary: [], cancel: true } })])).toEqual([
+      { groupStart: true },
     ]);
-    expect(picks.get('m1')).toBe('no');
-    expect(picks.has('m2')).toBe(false);
-  });
-});
-
-describe('isWelcomeState', () => {
-  const welcome = msg('w', 'bot', 'menu', [
-    { type: 'text', text: { key: 'hi' } },
-    { type: 'choices', nodeId: 'menu', choices: [{ id: 'a', label: { key: 'a' } }] },
-  ]);
-
-  it('holds before the visitor acts: nothing yet, or bot text and replies only', () => {
-    expect(isWelcomeState([])).toBe(true);
-    expect(isWelcomeState([msg('t', 'bot', 'hello', [{ type: 'text', text: { key: 'hello' } }]), welcome])).toBe(true);
   });
 
-  it('ends with the first pick or typed message', () => {
-    expect(isWelcomeState([welcome, { ...msg('p', 'user', 'menu'), choiceId: 'a' }])).toBe(false);
-    expect(isWelcomeState([welcome, msg('u', 'user', 'menu', [{ type: 'userText', value: 'hey' }])])).toBe(false);
+  it('ticks: clock until the server logged it (seq), one tick, two once a shown bot message follows', () => {
+    const user = msg('u', 'user', { text: 'pick' });
+    const saved = msg('u', 'user', { text: 'pick', seq: 3 });
+    expect(getTicks([user], 0)).toBe('pending');
+    expect(getTicks([user, msg('b', 'bot', { text: 'answer' })], 0)).toBe('pending');
+    expect(getTicks([saved], 0)).toBe('saved');
+    expect(getTicks([saved, msg('n', 'bot', {})], 0)).toBe('saved');
+    expect(getTicks([saved, msg('a', 'bot', { actions: [{ name: 'x' }] })], 0)).toBe('answered');
+    expect(getTicks([saved, msg('b', 'bot', { text: 'answer' })], 0)).toBe('answered');
   });
 
-  it('never for content the welcome cannot show', () => {
-    expect(isWelcomeState([msg('k', 'bot', 'res', [{ type: 'cards', kind: 'product', items: [{}] }])])).toBe(false);
-    expect(isWelcomeState([msg('e', 'bot', 'x', [{ type: 'error', text: { key: 'oops' } }])])).toBe(false);
+  it("picks: each answered menu's latest press, by the menu's message id", () => {
+    const picks = getChoicePicks([
+      msg('m', 'bot', { text: 'menu', actions: [{ name: 'a' }, { name: 'b' }] }),
+      msg('p1', 'user', { text: 'A', pressed: { messageId: 'm', index: 0 } }),
+      msg('t', 'user', { text: 'typed' }),
+      msg('p2', 'user', { text: 'B', pressed: { messageId: 'm', index: 1 } }),
+    ]);
+    expect([...picks]).toEqual([['m', { index: 1, messageId: 'p2' }]]);
   });
 });
 
@@ -245,47 +152,53 @@ describe('COMPACT_QUERY', () => {
 });
 
 describe('typing pace', () => {
-  const tr = (text: { key: string }) => text.key;
-  const text = (key: string): ChatMessage['outputs'] => [{ type: 'text', text: { key } }];
-  const at = (id: string, actor: 'bot' | 'user', iso: string, outputs: ChatMessage['outputs']) => ({
-    ...msg(id, actor, 'n', outputs),
-    at: iso,
-  });
+  const at = (id: string, actor: 'bot' | 'user', iso: string, over: Partial<ChatMessage> = {}) =>
+    msg(id, actor, { at: iso, ...over });
 
   it('keeps a bot message between the min and max, by the length of its text', () => {
-    expect(getPaceDelay(msg('a', 'bot', 'n', text('hi')), tr)).toBe(CHAT_PACE.minMs);
-    expect(getPaceDelay(msg('b', 'bot', 'n', text('x'.repeat(100))), tr)).toBe(
+    expect(getPaceDelay(msg('a', 'bot', { text: 'hi' }))).toBe(CHAT_PACE.minMs);
+    expect(getPaceDelay(msg('b', 'bot', { text: 'x'.repeat(100) }))).toBe(
       CHAT_PACE.baseMs + 100 * CHAT_PACE.perCharMs
     );
-    expect(getPaceDelay(msg('c', 'bot', 'n', text('x'.repeat(1000))), tr)).toBe(CHAT_PACE.maxMs);
+    expect(getPaceDelay(msg('c', 'bot', { text: 'x'.repeat(1000) }))).toBe(CHAT_PACE.maxMs);
   });
 
-  it('never delays the visitor, an action alone, a pending lookup or an error', () => {
-    expect(getPaceDelay(msg('u', 'user', 'n', [{ type: 'userText', value: 'hello' }]), tr)).toBe(0);
-    expect(getPaceDelay(msg('a', 'bot', 'n', [{ type: 'action', action: 'openCart' }]), tr)).toBe(0);
-    expect(getPaceDelay(msg('p', 'bot', 'n', [{ type: 'pending' }]), tr)).toBe(0);
-    expect(getPaceDelay(msg('e', 'bot', 'n', [{ type: 'error', text: { key: 'oops' } }]), tr)).toBe(0);
+  it('never delays the visitor, an empty message or an error; buttons alone wait the minimum', () => {
+    expect(getPaceDelay(msg('u', 'user', { text: 'hello' }))).toBe(0);
+    expect(getPaceDelay(msg('n', 'bot', {}))).toBe(0);
+    expect(getPaceDelay(msg('e', 'bot', { error: 'network' }))).toBe(0);
+    expect(getPaceDelay(msg('a', 'bot', { actions: [{ name: 'openCart' }] }))).toBe(CHAT_PACE.minMs);
   });
 
   it('chains bot messages and counts work already done as typing time', () => {
     const t0 = Date.parse('2026-01-01T00:00:00Z');
     const messages = [
-      at('u', 'user', '2026-01-01T00:00:00Z', [{ type: 'userText', value: 'hi' }]),
-      at('b1', 'bot', '2026-01-01T00:00:00.010Z', text('a')),
-      at('b2', 'bot', '2026-01-01T00:00:00.020Z', text('b')),
+      at('u', 'user', '2026-01-01T00:00:00Z', { text: 'hi' }),
+      at('b1', 'bot', '2026-01-01T00:00:00.010Z', { text: 'a' }),
+      at('b2', 'bot', '2026-01-01T00:00:00.020Z', { text: 'b' }),
       // An AI answer that took 5 s: no extra wait.
-      at('b3', 'bot', '2026-01-01T00:00:05Z', text('c')),
+      at('b3', 'bot', '2026-01-01T00:00:05Z', { text: 'c' }),
     ];
     const times = getRevealTimes(messages, (m) => (m.actor === 'user' ? 0 : 1000));
     expect(times).toEqual([t0, t0 + 1000, t0 + 2000, t0 + 5000]);
   });
 
+  it("the launcher's hint shows at once; the welcome after it is typed (W8)", () => {
+    const t0 = Date.parse('2026-01-01T00:00:00Z');
+    const messages = [
+      at('h', 'bot', '2026-01-01T00:00:00Z', { text: 'Need help?', hint: true }),
+      // the list answered 300 ms after the open
+      at('w', 'bot', '2026-01-01T00:00:00.300Z', { text: 'Hello' }),
+    ];
+    expect(getRevealTimes(messages, () => 1000)).toEqual([t0, t0 + 1000]);
+  });
+
   it('shows the prefix whose time has come, and the visitor message with all before it', () => {
     const t0 = Date.parse('2026-01-01T00:00:00Z');
     const messages = [
-      at('b1', 'bot', '2026-01-01T00:00:00Z', text('a')),
-      at('b2', 'bot', '2026-01-01T00:00:00Z', text('b')),
-      at('u', 'user', '2026-01-01T00:00:00.500Z', [{ type: 'userText', value: 'hi' }]),
+      at('b1', 'bot', '2026-01-01T00:00:00Z', { text: 'a' }),
+      at('b2', 'bot', '2026-01-01T00:00:00Z', { text: 'b' }),
+      at('u', 'user', '2026-01-01T00:00:00.500Z', { text: 'hi' }),
     ];
     const times = getRevealTimes(messages, () => 1000);
     expect(times).toEqual([t0 + 1000, t0 + 2000, t0 + 500]);
@@ -294,26 +207,10 @@ describe('typing pace', () => {
     expect(getShownCount(times, t0 + 500)).toBe(3);
   });
 
-  it('shows a message with an action at once, with all before it; the next waits from it', () => {
-    const t0 = Date.parse('2026-01-01T00:00:00Z');
-    const messages = [
-      at('b1', 'bot', '2026-01-01T00:00:00Z', text('a')),
-      at('act', 'bot', '2026-01-01T00:00:00Z', [
-        ...text('opening the login'),
-        { type: 'action', action: 'openLogin' },
-      ]),
-      at('b2', 'bot', '2026-01-01T00:00:00Z', text('c')),
-    ];
-    const times = getRevealTimes(messages, () => 1000);
-    expect(times).toEqual([t0 + 1000, t0, t0 + 1000]);
-    expect(getShownCount(times, t0)).toBe(2);
-    expect(getShownCount(times, t0 + 1000)).toBe(3);
-  });
-
   it('shows a restored conversation at once', () => {
     const messages = [
-      at('b1', 'bot', '2025-06-01T10:00:00Z', text('a')),
-      at('b2', 'bot', '2025-06-01T10:00:00Z', text('b')),
+      at('b1', 'bot', '2025-06-01T10:00:00Z', { text: 'a' }),
+      at('b2', 'bot', '2025-06-01T10:00:00Z', { text: 'b' }),
     ];
     const times = getRevealTimes(messages, () => CHAT_PACE.maxMs);
     expect(getShownCount(times, Date.now())).toBe(2);

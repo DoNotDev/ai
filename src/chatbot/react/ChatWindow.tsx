@@ -3,31 +3,54 @@
 
 /**
  * @fileoverview Chat window (lazy)
- * @description The chat panel of {@link ChatWidget}, WhatsApp-like (owner, 2026-11-30): a header
- * (avatar, title on one line, a smaller status line "online", then History (signed-in visitors of
- * a published bot), « New conversation », download (opt-in) and close as small icon buttons with
+ * @description The chat panel of the app's bot (`ChatBot`), WhatsApp-like (owner, 2026-11-30): a header
+ * (avatar, title on one line, a smaller status line "online", then History (when the server lists
+ * the `history` capability), « New conversation », download (opt-in) and close as small icon buttons with
  * tight gaps, hover titles only, no tooltip), the transcript
  * on a plain wallpaper (`--chat-wallpaper`; header and typing bar share one surface,
  * `--chat-bar`, no dividers) anchored to the bottom, with grouped bubbles, time and
- * ticks (no day pills), typing dots while the bot works and before each bot message (typed at a human pace,
- * 1-3 s by its length: `usePacedState`, owner decision 2026-12-02) and a round scroll-to-bottom
- * button when scrolled up.
+ * ticks (no day pills) and a round scroll-to-bottom button whenever the log's bottom is out of
+ * view, with the count of the bot's messages that arrived out of view (WhatsApp).
+ * One shape, one loading (owner rule 2026-12-10): the window draws `useChatbot('messages')`, each
+ * bot turn whole as the store built it (`ChatMessageView`: its text, buttons, content, its step,
+ * summary or buttons on offer), and the typing dots while `useChatbot('loading')` (a request
+ * runs, or the next bot message waits for its typing time: 1-3 s by its length, owner decision
+ * 2026-12-02). No other gate.
  * It opens on the latest message and keeps it in view while content grows (images loading, the
  * typing field growing) unless the visitor scrolled up. The typing bar is always there
  * (WhatsApp): a pill field and one round brand button in `--accent` (mic when empty and dictation exists, send
  * with text, stop while dictating with the words shown live); when typing is not open, the field
  * is disabled with a short
- * placeholder ("Choose an answer above", or "Conversation ended").
- * Until the visitor acts (no pick, no typed message: `isWelcomeState`), the log shows the welcome
- * layout instead (`ChatWelcome`, W7): avatar large, name, welcome text, the root menu as chips.
- * Every menu keeps its replies once answered (D5, owner 2026-12-04): an answered menu folds to
- * its latest pick with « Change answer » (W4; a reply of an earlier menu runs its branch at the
- * bottom), a reply that cannot be picked now disabled; a pick draws no visitor bubble; each menu
- * is one tab stop, arrows move inside it (W6). Every bot message has a small 👎 / 👍 pair (D4,
- * D8: changeable, the active thumb tapped again clears it; no question, no thanks). History (owner
- * 2026-12-07) lists the past conversations in the log and opens one read-only (ratings still
- * live, `rateStored`), a back arrow at the header's start returns to the current one.
+ * placeholder ("Choose an answer above").
+ * One layout, the transcript (W8, owner 2026-12-09): the opening is the bot's first message, typed
+ * like any other, its buttons under it: the welcome, or the launcher's hint (with its own buttons)
+ * when the panel was opened from it, never both.
+ * A bot message's buttons sit on the visitor's side under it until one is pressed (every
+ * unanswered set stays, D5); the press is the visitor's own bubble, its pencil brings the buttons
+ * back; the scope buttons are the router's « not understood » replies' own buttons, shown the same
+ * way; an answer or the welcome never gets them. Each
+ * set of replies is one tab stop, arrows move inside it (W6). A step is the bot's question with
+ * its answers as the same replies ([Passer] on an optional field, [Annuler] always); before a
+ * write, the summary shows each answer as the visitor's bubble with its pencil, then [Envoyer] and
+ * [Annuler]. A text or number answer's pencil makes its bubble's text editable in place (✓ or
+ * Enter saves, ✕ or Escape cancels; the answer is resent as the step's and checked again); a
+ * choice's pencil reopens its step. A completed write closes the send: the summary goes, the
+ * result's bubble ends with « Anything else? », the result's follow-up buttons under it. One
+ * message is one bubble. Every bot message the server numbered has a small
+ * 👎 / 👍 pair (D4, D8: changeable, the active thumb tapped again clears it). While `loading`
+ * every control is off: replies, pencils, thumbs, send, History's rows, the header's actions but
+ * close; the typing field stays enabled and keeps its focus (and the phone its keyboard) through
+ * send, typing dots and reply, its text waiting until the bot is done; the mic stays as ever
+ * (shown while the field is empty). History
+ * (owner 2026-12-07) lists the past conversations in the log and opens one read-only with its
+ * ratings (still changeable), a back arrow at the header's start returns to the current one.
+ * Typing closed by the conversation's message cap (`limitReached`) shows the typing limit notice
+ * under the bar; the field takes at most `textMax` characters (an open report step's 4,000, else
+ * the server's cap), growing to five lines then scrolling, its counter shown near the limit.
  * Loaded on the first open only (`React.lazy`): the page bundle carries the launcher, not this.
+ * It opens at its final look, in place of the launcher's placeholder frame (no enter animation:
+ * `panelFrame`), its typing dots where the placeholder drew them (`ChatTypingBubble`), its field's
+ * placeholder unchanged until the first list says typing is closed.
  *
  * Layering (owner decisions 2026-11-30-chatbot-mobile-layering): on a phone the panel is a
  * full-screen modal dialog (the page behind is hidden from assistive technology, scroll-locked
@@ -37,12 +60,12 @@
  * Escape also with focus on the page (WCAG 2.2 SC 2.4.11). Both are Radix Dialog (the primitive
  * of every framework sheet and dialog), never a native `<dialog>`.
  *
- * @version 0.3.0
+ * @version 0.5.0
  * @since 0.3.3
  * @author AMBROISE PARK Consulting
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode, UIEvent } from 'react';
 import {
   ArrowDown,
@@ -62,23 +85,19 @@ import {
   SheetPortalPrimitive,
   SheetPrimitive,
   SheetTitlePrimitive,
-  Stack,
   Text,
   VisuallyHidden,
   isRTLLanguage,
 } from '@donotdev/components';
-import { CHAT_HISTORY_CONVERSATIONS_MAX, CHAT_ROUTE } from '@donotdev/core';
-import type { ChatConversationSummary, ChatRating, ChatText } from '@donotdev/core';
+import { FEATURE_STATUS } from '@donotdev/core';
+import type { ChatMessage, ChatPastConversation, ChatRating } from '@donotdev/core';
 
-import { isChatAnswer } from '../engine';
-import type { ChatEngineState, ChatMessage } from '../types';
-import { setChatbot, useChatbot } from '../useChatbot';
-import { reportChatbotError, runChatbotCall } from './botRuntime';
-import { ChatPanelProvider } from './ChatChoices';
+import { acted } from '../store/store';
+import { useChatbot } from '../useChatbot';
 import { focusLauncher } from './ChatLauncher';
-import { ChatMessageView, ChatTypingBubble } from './ChatMessageView';
+import { ChatMessageView } from './ChatMessageView';
+import { ChatTypingBubble } from './ChatPanelShell';
 import { ChatTextField } from './ChatTextField';
-import { ChatWelcome } from './ChatWelcome';
 import {
   COMPACT_QUERY,
   TOUCH_QUERY,
@@ -88,7 +107,7 @@ import {
   getChoicePicks,
   getMessageLayouts,
   getTicks,
-  isWelcomeState,
+  reportChatbotError,
   transcriptFileName,
 } from './helpers';
 import type { ChatAnnouncement } from './helpers';
@@ -99,14 +118,19 @@ import {
   headerButtonStyle,
   headerCompactStyle,
   headerStyle,
+  inputAreaStyle,
+  logContentStyle,
   logFrameStyle,
+  logStyle,
   panelCompactStyle,
   panelDesktopStyle,
+  roundButtonStyle,
+  typingRowGroupedStyle,
+  typingRowStyle,
 } from './panelFrame';
 import { useChatShell } from './shell';
-import type { ChatAvatar, ChatCardRenderer } from './types';
+import type { ChatAvatar, ChatCardRenderer, ChatStepRenderer } from './types';
 import { useMediaMatch } from './useMediaMatch';
-import { usePacedState } from './usePacedState';
 import { useDictation } from './useSpeech';
 
 /** Scrolled this close (px) to the bottom counts as at the bottom. */
@@ -131,34 +155,6 @@ const statusStyle = { fontSize: 'var(--font-size-xs)' } as const;
 
 /** Header actions: three small icon buttons, no gap (each still a 36px target: WCAG 2.2 SC 2.5.8). */
 const headerActionsStyle = { display: 'flex', flex: '0 0 auto' } as const;
-
-const logStyle = {
-  flex: '1 1 auto',
-  minHeight: 0,
-  overflowY: 'auto',
-  overscrollBehavior: 'contain',
-  padding: `var(--gap-sm) ${EDGE}`,
-  display: 'flex',
-  flexDirection: 'column',
-  // Programmatic focus lands here when no field takes it (`focusInto`): no ring.
-  outline: 'none',
-} as const;
-
-/**
- * The messages, pushed to the bottom of the log (no void above the typing bar), still
- * scrollable. Observed: when it grows (an image loads) the latest message stays in view.
- */
-const logContentStyle = {
-  marginBlockStart: 'auto',
-  display: 'flex',
-  flexDirection: 'column',
-} as const;
-
-/** The welcome layout (W7): centred in the log's height, not pushed to its bottom. */
-const logContentWelcomeStyle = {
-  ...logContentStyle,
-  marginBlock: 'auto',
-} as const;
 
 /** History's back arrow, mirrored in right-to-left (it points to the start side). */
 const backButtonRtlStyle = {
@@ -193,16 +189,6 @@ const historyRowTextStyle = {
   minWidth: 0,
 } as const;
 
-/** The typing dots' row: a group's first bubble after the visitor, else grouped with the bot's. */
-const typingRowStyle = {
-  display: 'flex',
-  marginBlockStart: 'var(--gap-sm)',
-} as const;
-const typingRowGroupedStyle = {
-  ...typingRowStyle,
-  marginBlockStart: 'calc(var(--gap-sm) / 4)',
-} as const;
-
 const scrollDownStyle = {
   position: 'absolute',
   insetInlineEnd: EDGE,
@@ -218,30 +204,12 @@ const scrollDownStyle = {
   boxShadow: 'var(--shadow-md)',
 } as const;
 
-/** Typing bar: the chat bar surface (same as the header), no divider. */
-const inputAreaStyle = {
-  padding: `var(--gap-sm) ${EDGE}`,
-  flex: '0 0 auto',
-  background: 'var(--chat-bar)',
-} as const;
-
 /** A notice under the typing bar (dictation unavailable, typing limit), on the same surface. */
 const noticeStyle = {
   paddingInline: EDGE,
   paddingBlockEnd: 'var(--gap-sm)',
   flex: '0 0 auto',
   background: 'var(--chat-bar)',
-} as const;
-
-/** The one round brand button outside the pill (mic, send, stop), always filled in `--accent`. */
-const roundButtonStyle = {
-  width: 'var(--touch-target)',
-  height: 'var(--touch-target)',
-  minHeight: 0,
-  padding: 0,
-  justifyContent: 'center',
-  borderRadius: 'var(--radius-full)',
-  flex: '0 0 auto',
 } as const;
 
 /** Writes the visual viewport's top offset and height as CSS variables on `element`. */
@@ -323,21 +291,41 @@ function setFieldValue(field: HTMLTextAreaElement, value: string) {
 
 /**
  * What History shows in the log: the list of past conversations (`rows` null while it loads), or
- * one of them read-only (`messages` null while it loads; `ratings` the visitor's ratings of its
- * answers, stored ones first). `failed`: the read failed.
+ * one of them read-only. `failed`: the read failed.
  */
 type HistoryView =
   | {
       at: 'list';
-      rows: readonly ChatConversationSummary[] | null;
+      rows: readonly ChatPastConversation[] | null;
       failed: boolean;
     }
   | {
       at: 'past';
-      messages: readonly ChatMessage[] | null;
+      contextId: string;
+      messages: readonly ChatMessage[];
+      /** The visitor's ratings of its answers, by message id (changed here once recorded). */
       ratings: Readonly<Record<string, ChatRating>>;
-      failed: boolean;
     };
+
+/** Most past conversations History lists. */
+const HISTORY_ROWS_MAX = 5;
+
+/**
+ * A past conversation as History opens it: its exchanges as transcript messages (what the visitor
+ * said, what the bot answered, each with its turn's `seq`) and the visitor's ratings of them.
+ */
+function pastView(row: ChatPastConversation): Extract<HistoryView, { at: 'past' }> {
+  const ratings: Record<string, ChatRating> = {};
+  const messages = row.messages.flatMap(({ at, seq, text, reply, rating }): ChatMessage[] => {
+    const bot = `past:${seq}:bot`;
+    if (reply && rating) ratings[bot] = rating;
+    return [
+      ...(text ? [{ id: `past:${seq}:user`, actor: 'user' as const, at, text, seq }] : []),
+      ...(reply ? [{ id: bot, actor: 'bot' as const, at, text: reply, seq }] : []),
+    ];
+  });
+  return { at: 'past', contextId: row.contextId, messages, ratings };
+}
 
 /** Days between two local calendar days (`chatDayKey`). */
 function daysBetween(from: string, to: string): number {
@@ -349,74 +337,85 @@ export interface ChatWindowProps {
   open: boolean;
   panelId: string;
   onOpenChange: (open: boolean) => void;
-  title: ChatText;
+  /** The panel is on screen (true) or gone (false): the launcher's placeholder panel gives way. */
+  onMounted: (mounted: boolean) => void;
+  /** Panel title, an i18n key (`ns:key`). */
+  title: string;
   avatar: ChatAvatar;
   cards?: Readonly<Record<string, ChatCardRenderer>>;
+  /** The host's custom step components, by format or field name. */
+  steps?: Readonly<Record<string, ChatStepRenderer>>;
   dictation: boolean;
   transcript: boolean;
 }
 
 /**
- * The chat panel, rendered from the bot's API (`useChatbot`, headless). Focus goes into it on
- * every open and, when it was lost, whenever a new menu or input becomes live (see `focusInto`:
- * never a reply button, never a field on a touch screen); Escape closes it. While the
- * conversation is being opened (`opening`) the log shows only the typing dots; busy (`busy`):
- * the typing dots show, replies and the typing bar are disabled.
+ * The chat panel, rendered from the bot's API (`useChatbot`, headless): its complete messages,
+ * and the typing dots while `loading`. Focus goes into it on every open and, when it was lost,
+ * whenever a new turn shows (see `focusInto`: never a reply button, never a field on a touch
+ * screen); Escape closes it (in an answer edited in place, it cancels that edit). Loading: every
+ * control but close and the typing field is off, the field keeps its focus, sending waits.
  *
- * @param props - Display props and the open state from the widget
+ * @param props - Display props and the open state from the bot
  */
 export function ChatWindow({
   open,
   panelId,
   onOpenChange,
+  onMounted,
   title,
   avatar,
   cards,
+  steps,
   dictation,
   transcript,
 }: ChatWindowProps) {
-  const tt = useChatbot('translate');
-  const status = useChatbot('conversation');
   const messages = useChatbot('messages');
+  const loading = useChatbot('loading');
   const conversationId = useChatbot('conversationId');
-  const opening = useChatbot('opening');
-  const busy = useChatbot('busy');
   const history = useChatbot('history');
-  const currentNode = useChatbot('currentNode');
-  const activeMessageId = useChatbot('activeMessageId');
   const send = useChatbot('send');
   const rate = useChatbot('rate');
-  const rateStored = useChatbot('rateStored');
   const restart = useChatbot('restart');
-  // The transcript as the visitor sees it: each new bot message after its typing dots.
-  const paced = usePacedState(messages, status, conversationId, tt);
   const canType = useChatbot('canType');
-  const typingLimitReached = useChatbot('typingLimitReached');
+  const textMax = useChatbot('textMax');
+  const limitReached = useChatbot('limitReached');
   const ratings = useChatbot('ratings');
-  const disabledChoices = useChatbot('disabledChoices');
+  const status = useChatbot('status');
   const { t, language } = useChatShell().useTranslation('ai');
+  const name = t(title);
   const [announcement, setAnnouncement] = useState('');
   const [filled, setFilled] = useState(false);
+  /** Answered menus brought back by the pencil of their press, by menu message id. */
+  const [reopened, setReopened] = useState<ReadonlySet<string>>(() => new Set());
   const [atBottom, setAtBottom] = useState(true);
-  const [panel, setPanel] = useState<HTMLDivElement | null>(null);
+  /**
+   * The messages shown when the visitor last saw the log's bottom, per conversation: the bot's
+   * shown after them count on the scroll-to-bottom button.
+   */
+  const [seen, setSeen] = useState<{ conversationId: string | null; count: number }>({
+    conversationId: null,
+    count: 0,
+  });
   const compact = useMediaMatch(COMPACT_QUERY);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const announced = useRef<string | null>(null);
-  // Tells the launcher its placeholder panel can leave: this window is on screen.
-  useEffect(() => {
+  // Tells the launcher its placeholder panel can leave: this window is on screen (before the
+  // browser paints it: never both panels in one frame).
+  useLayoutEffect(() => {
     if (!open) return;
-    setChatbot({ panelMounted: true });
-    return () => setChatbot({ panelMounted: false });
-  }, [open]);
+    onMounted(true);
+    return () => onMounted(false);
+  }, [open, onMounted]);
   /** Pinned to the bottom: the log follows new and growing content until the visitor scrolls up. */
   const atBottomRef = useRef(true);
   /**
-   * The welcome layout is shown (set on every render): the log reads from the top then, it never
+   * History's list is shown (set on every render): the log reads from the top then, it never
    * follows the bottom (that rule is the transcript's).
    */
-  const welcomeRef = useRef(false);
+  const fromTopRef = useRef(false);
   /** The log's scroll position at its last scroll event: tells a scroll up from one down. */
   const lastScrollTop = useRef(0);
   /** The field's text when dictation started: the live words are appended to it. */
@@ -426,29 +425,27 @@ export function ChatWindow({
   /** Counts History's reads: a read answered after the visitor moved on is dropped. */
   const historyRead = useRef(0);
 
-  const setPanelRef = (element: HTMLDivElement | null) => {
-    panelRef.current = element;
-    setPanel(element);
-  };
-
   /**
    * The log's ref (stable: React re-attaches a new callback on every render). The log mounts with
    * the panel (every open: Radix mounts the panel's content on open): it starts at the latest
    * message, pinned. Then a `ResizeObserver` on the log (the typing field grows, the keyboard
-   * opens) and on its content (an image loads, result cards, a late lookup) keeps the latest
-   * message in view while pinned; scrolled up, it re-measures, so the scroll-to-bottom button
-   * shows. The welcome layout opens at the top and is never moved (a short panel shows the
-   * avatar, the visitor scrolls to the rest).
+   * opens) and on its content (an image loads, result cards) keeps the latest message in view
+   * while pinned; scrolled up, it re-measures, so the scroll-to-bottom button shows.
    */
   const [attachLog] = useState(() => (log: HTMLDivElement | null) => {
     logRef.current = log;
     if (!log) return;
-    log.scrollTop = welcomeRef.current ? 0 : log.scrollHeight;
+    log.scrollTop = log.scrollHeight;
     lastScrollTop.current = log.scrollTop;
     atBottomRef.current = true;
     setAtBottom(true);
     const observer = new ResizeObserver(() => {
-      if (welcomeRef.current) return;
+      if (fromTopRef.current) {
+        const bottom = isAtBottom(log);
+        atBottomRef.current = bottom;
+        setAtBottom(bottom);
+        return;
+      }
       if (atBottomRef.current) {
         log.scrollTop = log.scrollHeight;
         return;
@@ -465,17 +462,13 @@ export function ChatWindow({
     };
   });
 
-  const typingNow = canType;
-  // A prompt or propose step takes typed text: its example answer.
-  const prompt =
-    currentNode?.kind === 'prompt' || currentNode?.kind === 'propose' ? currentNode : undefined;
-  // The typing bar is always there; typing is open when the engine takes text, at most
-  // `CHAT_ROUTE.TEXT_MAX` characters (the framework's limit, everywhere). While the bot works,
-  // the bar keeps its last open/closed state (no flicker on every turn; sending waits for the
-  // bot). The sent text itself leaves the field at once (`sendTyped`).
-  const [typingOpen, setTypingOpen] = useState(typingNow);
-  if (paced.status !== 'running' && typingOpen !== typingNow) {
-    setTypingOpen(typingNow);
+  // The typing bar is always there; typing is open when the store takes text, at most `textMax`
+  // characters (the server's cap). While loading, the bar keeps its last open/closed state (no
+  // flicker on every turn; sending waits for the bot). The sent text itself leaves the field at
+  // once (`sendTyped`).
+  const [typingOpen, setTypingOpen] = useState(canType);
+  if (!loading && typingOpen !== canType) {
+    setTypingOpen(canType);
   }
 
   const dictationState = useDictation(
@@ -492,25 +485,32 @@ export function ChatWindow({
     reportChatbotError
   );
 
-  // A message still behind its typing dots is not live yet.
-  const activeId = paced.status === 'waiting' ? activeMessageId : null;
-  const lastMessage = paced.messages[paced.messages.length - 1];
-  // The reply each answered row of replies folds to (D5, W4: the latest pick, per row).
-  const picks = getChoicePicks(paced.messages);
-  // The visitor has not acted yet: the welcome layout replaces the transcript (W7). While an earlier
-  // conversation may still arrive (`history`), neither layout: the log shows the typing dots only, then
-  // whichever layout applies once history settled (no jump either way).
-  const welcome = !opening && historyView === null && isWelcomeState(paced.messages);
-  // The History list reads from its top too: the log never follows its bottom.
-  welcomeRef.current = welcome || historyView?.at === 'list';
-  // Replies wait while the bot answers (or a new tree loads): a tap would be refused.
-  const repliesLocked = busy || paced.status === 'running';
-  const layouts = getMessageLayouts(paced.messages);
-  // The last message the transcript shows (an action alone shows nothing): the typing dots group with it.
-  const lastShown = paced.messages.filter((_, index) => layouts[index] !== null).at(-1);
+  const lastMessage = messages.at(-1);
+  // The latest press of each answered menu (D5, W4): its buttons hide, its press carries the pencil.
+  const picks = getChoicePicks(messages);
+  // The History list reads from its top: the log never follows its bottom.
+  fromTopRef.current = historyView?.at === 'list';
+  const layouts = getMessageLayouts(messages);
+  // The last message the transcript shows: the typing dots group with it.
+  const shown = messages.filter((_, index) => layouts[index] !== null);
+  const lastShown = shown.at(-1);
+  // Seen up to the bottom (or a new conversation: nothing of it is new yet).
+  const seenStale =
+    seen.conversationId !== conversationId || (atBottom && seen.count !== shown.length);
+  useEffect(() => {
+    if (seenStale) setSeen({ conversationId, count: shown.length });
+  }, [seenStale, conversationId, shown.length]);
+  // Bot messages shown since the visitor last saw the bottom (the current conversation only).
+  const unread =
+    atBottom || seenStale || historyView !== null
+      ? 0
+      : shown.slice(seen.count).filter((message) => message.actor === 'bot').length;
+
+  // The turn on screen once ready (one key: focus and scroll follow it).
+  const liveKey = loading ? null : (lastMessage?.id ?? null);
 
   // Focus stays where the visitor is (the typing field, a reply they tabbed to). It moves into the
-  // panel only when it was lost: a picked reply unmounted, the input opened or closed (the first
+  // panel only when it was lost: a pressed reply unmounted, the input opened or closed (the first
   // focus on open is Radix's `onOpenAutoFocus` below: it mounts the panel a render after `open`).
   useEffect(() => {
     if (!open) return;
@@ -526,7 +526,7 @@ export function ChatWindow({
       return;
     }
     focusInto(element);
-  }, [open, activeId, typingOpen]);
+  }, [open, liveKey, typingOpen]);
 
   // Typing closed (buttons only, a blocked visitor): the field empties, its next opening starts blank.
   useEffect(() => {
@@ -548,57 +548,48 @@ export function ChatWindow({
 
   // Newest message in view when the visitor is at the bottom or just wrote; else the
   // scroll-to-bottom button shows (WhatsApp keeps the reader where they are). Content that grows
-  // later (images) is followed by the log's observer (`attachLog`). The welcome layout reads from
-  // its top (W7); leaving it (the first pick or typed message) goes to the bottom.
+  // later (images) is followed by the log's observer (`attachLog`).
   useEffect(() => {
     const log = logRef.current;
     if (!log) return;
-    if (welcome) {
-      log.scrollTop = 0;
-      return;
-    }
     if (atBottomRef.current || lastMessage?.actor === 'user') {
       log.scrollTop = log.scrollHeight;
       atBottomRef.current = true;
     }
-  }, [lastMessage?.id, lastMessage?.outputs, paced.status, welcome]);
+  }, [lastMessage?.id, liveKey, loading]);
 
   // History: the list opens at its top, a past conversation at its latest message; back on the
   // current conversation, at its latest message.
   const historyAt = historyView?.at ?? null;
-  const historyLoaded =
-    historyView === null ||
-    (historyView.at === 'list' ? historyView.rows !== null : historyView.messages !== null);
+  const historyLoaded = historyView?.at !== 'list' || historyView.rows !== null;
   useEffect(() => {
     const log = logRef.current;
-    if (!log || (welcomeRef.current && historyAt === null)) return;
+    if (!log) return;
     log.scrollTop = historyAt === 'list' ? 0 : log.scrollHeight;
     atBottomRef.current = historyAt !== 'list';
     setAtBottom(true);
   }, [historyAt, historyLoaded]);
 
-  // One polite live region: announce a bot message once its node has finished.
-  const next: ChatAnnouncement | null = getAnnouncement(paced.messages, paced.status);
+  // One polite live region: announce a bot message once it shows.
+  const next: ChatAnnouncement | null = getAnnouncement(messages, loading);
   useEffect(() => {
     if (!next || next.id === announced.current) return;
     announced.current = next.id;
-    setAnnouncement(
-      t('chatbot.newMessage', {
-        title: tt(title),
-        text: next.texts.map(tt).join(' '),
-      })
-    );
+    setAnnouncement(t('chatbot.newMessage', { title: name, text: next.texts.join(' ') }));
   });
 
   // Only the visitor scrolling up unpins the log; reaching the bottom pins it again. The event of
   // the log's own scroll to the bottom can arrive after more content was added (a follow-up
   // message, an image): not at the bottom then, but not scrolled up, so it stays pinned and the
-  // observer follows the new content (it unpinned there, leaving the last menu under the bar).
+  // observer follows the new content.
   const onLogScroll = (event: UIEvent<HTMLDivElement>) => {
     const log = event.currentTarget;
     const up = log.scrollTop < lastScrollTop.current;
     lastScrollTop.current = log.scrollTop;
-    const pinned = isAtBottom(log) || (atBottomRef.current && !up);
+    // History's list never follows its bottom: only where the visitor is counts.
+    const pinned = fromTopRef.current
+      ? isAtBottom(log)
+      : isAtBottom(log) || (atBottomRef.current && !up);
     atBottomRef.current = pinned;
     setAtBottom(pinned);
   };
@@ -617,20 +608,15 @@ export function ChatWindow({
   const sendTyped = () => {
     const field = inputRef.current;
     // Typed while the bot works: the text waits in the field until the bot is done.
-    if (!field || !typingOpen || busy || paced.status === 'running') return;
+    if (!field || !typingOpen || loading) return;
     const text = field.value.trim();
     if (text === '') {
       field.focus({ preventScroll: true });
       return;
     }
-    const call = () => send(text);
-    // The field empties at once (WhatsApp: the bubble is the feedback, no duplicate text); a failed
-    // send puts the text back, unless the visitor already typed something else.
-    const typed = field.value;
+    // The field empties at once (WhatsApp: the bubble is the feedback, no duplicate text).
     setFieldValue(field, '');
-    void runChatbotCall(call).then((ok) => {
-      if (!ok && field.value === '') setFieldValue(field, typed);
-    });
+    send(text).catch(reportChatbotError);
   };
 
   const startDictation = () => {
@@ -640,24 +626,22 @@ export function ChatWindow({
     dictationState.toggle();
   };
 
-  // « New conversation »: nothing to restart until the visitor acted (a pick, a typed message);
-  // never while the conversation is being opened or a new tree loads. Ratings alone do not count.
-  const nothingNew = !messages.some((message) => message.actor === 'user');
-  const newDisabled = busy || opening || nothingNew;
+  // « New conversation »: nothing to restart until the visitor acted (a press, a typed message).
+  const nothingNew = !acted(messages);
+  const newDisabled = loading || nothingNew;
   const startNew = (): void => {
     closeHistory();
-    void runChatbotCall(restart).then((ok) => {
+    restart().then(() => {
       // The button is disabled now (nothing to restart): focus goes back into the panel.
       const element = panelRef.current;
-      if (ok && element) focusInto(element);
-    });
+      if (element) focusInto(element);
+    }, reportChatbotError);
   };
 
   const saveTranscript = () => {
     closeHistory();
-    const text = buildTranscript(paced.messages, {
-      tt,
-      botName: tt(title),
+    const text = buildTranscript(messages, {
+      botName: name,
       youName: t('chatbot.you'),
       results: (count) => t('chatbot.transcript.results', { count }),
       time: (iso) =>
@@ -666,7 +650,7 @@ export function ChatWindow({
           timeStyle: 'short',
         }),
     });
-    downloadText(transcriptFileName(tt(title), new Date().toISOString(), language), text);
+    downloadText(transcriptFileName(name, new Date().toISOString(), language), text);
   };
 
   /** Back to the current conversation (a pending History read is dropped). */
@@ -685,8 +669,8 @@ export function ChatWindow({
       (rows) => {
         if (read !== historyRead.current) return;
         const past = rows
-          .filter((row) => row.conversationId !== current && row.opening !== null)
-          .slice(0, CHAT_HISTORY_CONVERSATIONS_MAX);
+          .filter((row) => row.contextId !== current && row.messages.length > 0)
+          .slice(0, HISTORY_ROWS_MAX);
         setHistoryView({ at: 'list', rows: past, failed: false });
       },
       (error: unknown) => {
@@ -694,48 +678,6 @@ export function ChatWindow({
         if (read === historyRead.current) setHistoryView({ at: 'list', rows: [], failed: true });
       }
     );
-  };
-
-  /** A past conversation, read-only: its turns are read now. */
-  const openPast = (conversationId: string): void => {
-    if (!history) return;
-    const read = ++historyRead.current;
-    setHistoryView({ at: 'past', messages: null, ratings: {}, failed: false });
-    history.read(conversationId).then(
-      (messages) => {
-        if (read !== historyRead.current) return;
-        const ratings: Record<string, ChatRating> = {};
-        for (const message of messages) {
-          if (message.rating !== undefined) ratings[message.id] = message.rating;
-        }
-        setHistoryView({ at: 'past', messages, ratings, failed: false });
-      },
-      (error: unknown) => {
-        console.error('[ChatBot] past conversation not read', error);
-        if (read === historyRead.current) {
-          setHistoryView({
-            at: 'past',
-            messages: [],
-            ratings: {},
-            failed: true,
-          });
-        }
-      }
-    );
-  };
-
-  /** Rates an answer of the past conversation shown: a rating turn of the current one. */
-  const ratePast = (message: ChatMessage, value: ChatRating | null): void => {
-    void runChatbotCall(async () => {
-      rateStored(value, message);
-      setHistoryView((view) => {
-        if (view?.at !== 'past') return view;
-        const ratings = { ...view.ratings };
-        if (value === null) delete ratings[message.id];
-        else ratings[message.id] = value;
-        return { ...view, ratings };
-      });
-    });
   };
 
   const rtl = isRTLLanguage(language);
@@ -747,73 +689,117 @@ export function ChatWindow({
     return new Date(iso).toLocaleDateString(language, { dateStyle: 'medium' });
   };
 
-  const speaking = paced.status === 'running';
-  /** A bot message's 👎 / 👍 pair: every answer can be rated (D8), welcome included. */
+  /**
+   * A bot message the server numbered: its 👎 / 👍 pair (the `rate` capability), off like every
+   * control while loading (a rating is a call too).
+   */
   const ratingOf = (message: ChatMessage) =>
-    isChatAnswer(message)
+    message.actor === 'bot' && message.seq !== undefined
       ? {
           value: ratings[message.id] ?? null,
           onRate: (value: ChatRating | null) => {
-            void runChatbotCall(async () => rate(value, message.id));
+            rate(message.id, value).catch(reportChatbotError);
           },
-          disabled: busy,
+          disabled: loading,
         }
       : undefined;
-  /** Messages as transcript bubbles: the current conversation's, or a past one's (read-only). */
+
+  /** An answer of the past conversation shown: rated in its own context, kept here once recorded. */
+  const pastRatingOf =
+    (view: Extract<HistoryView, { at: 'past' }>) => (message: ChatMessage) =>
+      history && message.actor === 'bot' && message.seq !== undefined
+        ? {
+            value: view.ratings[message.id] ?? null,
+            onRate: (value: ChatRating | null) => {
+              const seq = message.seq;
+              if (seq === undefined) return;
+              history.rate(view.contextId, seq, value).then((recorded) => {
+                if (!recorded) return;
+                setHistoryView((shown) => {
+                  if (shown?.at !== 'past' || shown.contextId !== view.contextId) return shown;
+                  const { [message.id]: _, ...ratings } = shown.ratings;
+                  return { ...shown, ratings: value ? { ...ratings, [message.id]: value } : ratings };
+                });
+              }, reportChatbotError);
+            },
+            disabled: loading,
+          }
+        : undefined;
+
+  /** An answer edited in place ended: its field went, focus goes back into the panel. */
+  const endEdit = () => {
+    const element = panelRef.current;
+    if (element) focusInto(element);
+  };
+
+  /**
+   * Messages as transcript bubbles, each drawn whole by `ChatMessageView`: the current
+   * conversation's (a press's pencil brings its menu back), or a past one's (read-only).
+   */
   const renderMessages = (
-    messages: readonly ChatMessage[],
+    list: readonly ChatMessage[],
     view: {
-      picks: ReturnType<typeof getChoicePicks>;
-      layouts: ReturnType<typeof getMessageLayouts>;
-      unavailable: ChatEngineState['disabledChoices'];
+      editable: boolean;
       locked: boolean;
-      ratingOf: typeof ratingOf;
+      ratingOf: (message: ChatMessage) => ReturnType<typeof ratingOf>;
     }
-  ): ReactNode[] =>
-    messages.map((message, index) => {
-      const layout = view.layouts[index];
+  ): ReactNode[] => {
+    const listLayouts = getMessageLayouts(list);
+    /** A menu's latest press → that menu (its pencil brings the menu's buttons back). */
+    const menuOfPick = new Map([...picks].map(([menuId, pick]) => [pick.messageId, menuId]));
+    return list.map((message, index) => {
+      const layout = listLayouts[index];
       if (!layout) return null;
       const isUser = message.actor === 'user';
+      const menuId = view.editable ? menuOfPick.get(message.id) : undefined;
       return (
         <ChatMessageView
           key={message.id}
           message={message}
           layout={layout}
-          ticks={isUser ? getTicks(messages, index) : undefined}
-          picked={view.picks.get(message.id)}
-          unavailable={view.unavailable[message.nodeId]}
+          ticks={isUser ? getTicks(list, index) : undefined}
+          picked={view.editable ? picks.get(message.id)?.index : undefined}
+          reopened={reopened.has(message.id)}
+          onPicked={() =>
+            setReopened((open) => {
+              if (!open.has(message.id)) return open;
+              const next = new Set(open);
+              next.delete(message.id);
+              return next;
+            })
+          }
+          onEdit={
+            menuId === undefined
+              ? undefined
+              : () => setReopened((open) => new Set(open).add(menuId))
+          }
+          onEditEnd={endEdit}
+          compact={compact}
           rating={view.ratingOf(message)}
           locked={view.locked}
           cards={cards}
-          speaker={isUser ? t('chatbot.you') : tt(title)}
+          steps={steps}
+          speaker={isUser ? t('chatbot.you') : name}
           language={language}
         />
       );
     });
-
-  /** A History row's opening line: the first pick's label or the first typed text. */
-  const openingLine = (row: ChatConversationSummary): string => {
-    const opening = row.opening;
-    if (opening?.type === 'text') return tt(opening.text);
-    if (opening?.type === 'userText') return opening.value;
-    return '';
   };
 
-  // While the bot works with nothing on screen yet (a lookup shows its own dots in its bubble).
-  const typingShown =
-    (speaking || busy) &&
-    !(
-      lastMessage?.actor === 'bot' &&
-      lastMessage.outputs.some((output) => output.type === 'pending')
-    );
+  /** A History row's opening line: the first thing said in it. */
+  const openingLine = (row: ChatPastConversation): string => {
+    const first = row.messages[0];
+    return first?.text ?? first?.reply ?? '';
+  };
+
   const listening = dictationState.status === 'listening';
   const dictationBusy =
     dictationState.status === 'installing' || dictationState.status === 'checking';
   const micShown = dictationState.available && !filled;
-  const typingPlaceholder = !typingOpen
-    ? t('chatbot.typeClosed')
-    : prompt?.placeholder
-      ? tt(prompt.placeholder)
+  // Before the first list the field waits with its usual placeholder (no text swap on open).
+  const typingPlaceholder =
+    !typingOpen && status === FEATURE_STATUS.READY
+      ? t('chatbot.typeClosed')
       : t('chatbot.typePlaceholder');
   const roundLabel = listening
     ? t('chatbot.dictation.stop')
@@ -826,7 +812,7 @@ export function ChatWindow({
       <SheetPortalPrimitive>
         {compact ? <SheetOverlayPrimitive style={overlayCompactStyle} /> : null}
         <SheetContentPrimitive
-          ref={setPanelRef}
+          ref={panelRef}
           id={panelId}
           className={PANEL_CLASS}
           aria-modal={compact ? true : undefined}
@@ -834,9 +820,13 @@ export function ChatWindow({
           style={compact ? panelCompactStyle : panelDesktopStyle}
           onOpenAutoFocus={focusOnMount}
           onCloseAutoFocus={returnFocusOnClose}
+          // Escape in an answer edited in place cancels that edit, never closes the window
+          onEscapeKeyDown={(event) => {
+            if (event.target instanceof Element && event.target.closest('[data-chat-edit]'))
+              event.preventDefault();
+          }}
           dismissOnOutside={compact}
         >
-          <ChatPanelProvider value={panel}>
             <header style={compact ? headerCompactStyle : headerStyle}>
               {historyView !== null ? (
                 <Button
@@ -846,16 +836,17 @@ export function ChatWindow({
                   style={rtl ? backButtonRtlStyle : headerButtonStyle}
                   aria-label={t('chatbot.history.back')}
                   title={t('chatbot.history.back')}
+                  disabled={loading}
                   onClick={closeHistory}
                 />
               ) : null}
               <span style={avatarSmallStyle} aria-hidden="true">
-                {avatar({ speaking, open, placement: 'header', t })}
+                {avatar({ speaking: loading, open, placement: 'header', t })}
               </span>
               <div style={titleBlockStyle}>
                 <SheetTitlePrimitive asChild>
                   <Text as="h2" level="body" weight="semibold" lines={1}>
-                    {tt(title)}
+                    {name}
                   </Text>
                 </SheetTitlePrimitive>
                 <Text as="p" variant="muted" level="caption" lines={1} style={statusStyle}>
@@ -871,7 +862,7 @@ export function ChatWindow({
                     style={headerButtonStyle}
                     aria-label={t('chatbot.history.open')}
                     title={t('chatbot.history.open')}
-                    disabled={busy || opening}
+                    disabled={loading}
                     onClick={openHistory}
                   />
                 ) : null}
@@ -893,7 +884,7 @@ export function ChatWindow({
                     style={headerButtonStyle}
                     aria-label={t('chatbot.transcript.download')}
                     title={t('chatbot.transcript.download')}
-                    disabled={paced.messages.length === 0}
+                    disabled={loading || messages.length === 0}
                     onClick={saveTranscript}
                   />
                 ) : null}
@@ -913,32 +904,14 @@ export function ChatWindow({
                 ref={attachLog}
                 role="log"
                 tabIndex={-1}
-                aria-label={tt(title)}
+                aria-label={name}
                 style={logStyle}
                 onScroll={onLogScroll}
               >
-                <div style={welcome ? logContentWelcomeStyle : logContentStyle}>
-                  {welcome ? (
-                    <ChatWelcome
-                      messages={paced.messages}
-                      avatar={avatar}
-                      speaking={speaking}
-                      name={tt(title)}
-                      ratingOf={ratingOf}
-                      unavailable={disabledChoices}
-                      locked={repliesLocked}
-                      typing={typingShown}
-                      compact={compact}
-                    />
-                  ) : opening || historyView !== null ? null : (
-                    renderMessages(paced.messages, {
-                      picks,
-                      layouts,
-                      unavailable: disabledChoices,
-                      locked: repliesLocked,
-                      ratingOf,
-                    })
-                  )}
+                <div style={logContentStyle}>
+                  {historyView !== null
+                    ? null
+                    : renderMessages(messages, { editable: true, locked: loading, ratingOf })}
                   {historyView?.at === 'list' && historyView.rows !== null ? (
                     <>
                       <Text as="h3" level="body" weight="semibold" style={historyNoteStyle}>
@@ -959,14 +932,15 @@ export function ChatWindow({
                       ) : (
                         <ul style={historyListStyle}>
                           {historyView.rows.map((row) => (
-                            <li key={row.conversationId}>
+                            <li key={row.contextId}>
                               <Button
                                 variant="ghost"
                                 display="full"
                                 fullWidth
                                 wrap
                                 style={historyRowStyle}
-                                onClick={() => openPast(row.conversationId)}
+                                disabled={loading}
+                                onClick={() => setHistoryView(pastView(row))}
                               >
                                 <span style={historyRowTextStyle}>
                                   <Text as="span" variant="muted" level="caption">
@@ -983,59 +957,41 @@ export function ChatWindow({
                       )}
                     </>
                   ) : null}
-                  {historyView?.at === 'past' && historyView.messages !== null ? (
-                    historyView.failed ? (
-                      <Text
-                        as="p"
-                        variant="muted"
-                        level="caption"
-                        role="status"
-                        style={historyNoteStyle}
-                      >
-                        {t('chatbot.history.failed')}
-                      </Text>
-                    ) : (
-                      renderMessages(historyView.messages, {
-                        picks: getChoicePicks(historyView.messages),
-                        layouts: getMessageLayouts(historyView.messages),
-                        unavailable: {},
+                  {historyView?.at === 'past'
+                    ? renderMessages(historyView.messages, {
+                        editable: false,
                         locked: true,
-                        ratingOf: (message) =>
-                          isChatAnswer(message)
-                            ? {
-                                value: historyView.ratings[message.id] ?? null,
-                                onRate: (value: ChatRating | null) => ratePast(message, value),
-                                disabled: busy,
-                              }
-                            : undefined,
+                        ratingOf: pastRatingOf(historyView),
                       })
-                    )
-                  ) : null}
-                  {opening ||
-                  !historyLoaded ||
-                  (historyView === null && typingShown && !welcome) ? (
+                    : null}
+                  {!historyLoaded || (historyView === null && loading) ? (
                     <div
                       style={
-                        !opening && historyView === null && lastShown?.actor === 'bot'
+                        historyView === null && lastShown?.actor === 'bot'
                           ? typingRowGroupedStyle
                           : typingRowStyle
                       }
                     >
                       <ChatTypingBubble
                         label={t('chatbot.status.typing')}
-                        tail={opening || historyView !== null || lastShown?.actor !== 'bot'}
+                        tail={historyView !== null || lastShown?.actor !== 'bot'}
                       />
                     </div>
                   ) : null}
                 </div>
               </div>
-              {atBottom || welcome || historyView?.at === 'list' ? null : (
+              {atBottom || historyView?.at === 'list' ? null : (
                 <Button
                   variant="ghost"
                   display="full"
                   icon={ArrowDown}
+                  badge={unread > 9 ? '9+' : unread}
                   style={scrollDownStyle}
-                  aria-label={t('chatbot.scrollDown')}
+                  aria-label={
+                    unread > 0
+                      ? `${t('chatbot.scrollDown')} (${t('chatbot.unread', { count: unread })})`
+                      : t('chatbot.scrollDown')
+                  }
                   title={t('chatbot.scrollDown')}
                   onClick={scrollDown}
                 />
@@ -1054,8 +1010,10 @@ export function ChatWindow({
                 placeholder={
                   historyView !== null ? t('chatbot.history.readOnly') : typingPlaceholder
                 }
-                maxLength={CHAT_ROUTE.TEXT_MAX}
-                disabled={!typingOpen || busy || historyView !== null}
+                maxLength={textMax}
+                // never disabled while the bot works: the field keeps its focus (and the phone its
+                // keyboard) through send, typing dots and reply; sending waits (`sendTyped`)
+                disabled={!typingOpen || historyView !== null}
                 focusTarget
                 onFilledChange={setFilled}
                 // The field closed under the focus: the log region takes it, never the panel (its
@@ -1081,10 +1039,15 @@ export function ChatWindow({
                     icon={listening ? Square : micShown ? Mic : SendHorizontal}
                     style={roundButtonStyle}
                     loading={micShown && dictationBusy}
-                    disabled={!typingOpen || busy || historyView !== null}
+                    // while loading only sending waits: the mic stays as ever (an empty field)
+                    disabled={
+                      !typingOpen || historyView !== null || (loading && !micShown && !listening)
+                    }
                     aria-label={roundLabel}
                     title={roundLabel}
                     aria-pressed={micShown || listening ? listening : undefined}
+                    // a press keeps the focus in the field (the phone keeps its keyboard)
+                    onMouseDown={(event) => event.preventDefault()}
                     onClick={listening || micShown ? startDictation : sendTyped}
                   />
                 }
@@ -1097,14 +1060,13 @@ export function ChatWindow({
                 </Text>
               </div>
             ) : null}
-            {!typingOpen && typingLimitReached ? (
+            {!typingOpen && limitReached ? (
               <div style={noticeStyle}>
                 <Text variant="muted" level="caption" role="status">
                   {t('chatbot.typingLimit')}
                 </Text>
               </div>
             ) : null}
-          </ChatPanelProvider>
         </SheetContentPrimitive>
       </SheetPortalPrimitive>
     </SheetPrimitive>

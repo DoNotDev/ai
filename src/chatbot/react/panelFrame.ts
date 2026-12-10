@@ -2,13 +2,15 @@
 
 /**
  * @fileoverview Chat panel frame styles
- * @description The panel's frame (its surface, desktop and phone sizes, header and transcript
- * frame), shared by the real window (`ChatWindow`, lazy) and the placeholder panel the launcher
- * shows while that window loads (`ChatPanelShell`, in the page bundle): the panel opens at its
- * final size, nothing jumps when the window takes over. Styles only: keep this module free of
+ * @description The panel's frame (its surface, desktop and phone sizes, header, transcript and
+ * typing bar, the bot's bubble and the typing dots' row), shared by the real window (`ChatWindow`,
+ * lazy) and the placeholder panel the launcher shows while that window loads (`ChatPanelShell`,
+ * in the page bundle): the panel opens at its final size and look with the typing dots where the
+ * window draws them (owner rule 2026-12-10: the dots or the final message, nothing in between),
+ * nothing jumps or fades when the window takes over. Styles only: keep this module free of
  * imports.
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.3.12
  * @author AMBROISE PARK Consulting
  */
@@ -35,6 +37,9 @@ const panelBase = {
   background: 'var(--popover)',
   // Focus lands on the panel itself when nothing in it should take it: no ring around the window.
   outline: 'none',
+  // The launcher's placeholder panel shows this frame at once: the real window takes over in place,
+  // never fading in over it (the floating surface's `floating-in` made the panel blink on open).
+  animation: 'none',
 } as const;
 
 /**
@@ -118,6 +123,20 @@ export const headerButtonStyle = {
   borderRadius: 'var(--radius-full)',
 } as const;
 
+/**
+ * A round button beside a typing field (the typing bar's mic / send / stop, an in-place edit's
+ * ✓ and ✕): a touch target, fully rounded.
+ */
+export const roundButtonStyle = {
+  width: 'var(--touch-target)',
+  height: 'var(--touch-target)',
+  minHeight: 0,
+  padding: 0,
+  justifyContent: 'center',
+  borderRadius: 'var(--radius-full)',
+  flex: '0 0 auto',
+} as const;
+
 /** The transcript and its scroll-to-bottom button. */
 export const logFrameStyle = {
   position: 'relative',
@@ -128,3 +147,82 @@ export const logFrameStyle = {
   background: 'var(--chat-wallpaper)',
 } as const;
 
+/** The transcript: scrolls, its messages pushed to the bottom ({@link logContentStyle}). */
+export const logStyle = {
+  flex: '1 1 auto',
+  minHeight: 0,
+  overflowY: 'auto',
+  overscrollBehavior: 'contain',
+  padding: `var(--gap-sm) ${EDGE}`,
+  display: 'flex',
+  flexDirection: 'column',
+  // Programmatic focus lands here when no field takes it (`focusInto`): no ring.
+  outline: 'none',
+} as const;
+
+/**
+ * The messages, pushed to the bottom of the log (no void above the typing bar), still
+ * scrollable. Observed: when it grows (an image loads) the latest message stays in view.
+ */
+export const logContentStyle = {
+  marginBlockStart: 'auto',
+  display: 'flex',
+  flexDirection: 'column',
+} as const;
+
+/** The typing dots' row: a group's first bubble after the visitor, else grouped with the bot's. */
+export const typingRowStyle = {
+  display: 'flex',
+  marginBlockStart: 'var(--gap-sm)',
+} as const;
+export const typingRowGroupedStyle = {
+  ...typingRowStyle,
+  marginBlockStart: 'calc(var(--gap-sm) / 4)',
+} as const;
+
+/** Typing bar: the chat bar surface (same as the header), no divider. */
+export const inputAreaStyle = {
+  padding: `var(--gap-sm) ${EDGE}`,
+  flex: '0 0 auto',
+  background: 'var(--chat-bar)',
+} as const;
+
+/** Bubble corner radius: the theme's floating-surface radius. */
+export const BUBBLE_RADIUS = 'var(--radius-floating)';
+
+/** Bubble card: text on top, attached reply buttons under it, clipped to the bubble's corners. */
+export const bubbleBase = {
+  position: 'relative',
+  minWidth: 0,
+  borderRadius: BUBBLE_RADIUS,
+  overflowWrap: 'anywhere',
+  lineHeight: 'var(--line-height)',
+  WebkitTouchCallout: 'none',
+} as const;
+
+/** The bot's bubble (its messages and its typing dots). */
+export const botBubbleStyle = {
+  ...bubbleBase,
+  background: 'var(--chat-bubble-in)',
+  color: 'var(--card-foreground)',
+  boxShadow: 'var(--shadow-sm)',
+} as const;
+
+/**
+ * The tail's nib: a small right triangle outside the square corner, its flat side on the
+ * bubble's top line (WhatsApp). Border triangle on logical sides: it mirrors in right-to-left.
+ */
+export const NIB = 'var(--gap-sm)';
+export const nibBase = {
+  position: 'absolute',
+  insetBlockStart: 0,
+  width: 0,
+  height: 0,
+  pointerEvents: 'none',
+} as const;
+export const botNibStyle = {
+  ...nibBase,
+  insetInlineStart: `calc(-1 * ${NIB})`,
+  borderBlockStart: `${NIB} solid var(--chat-bubble-in)`,
+  borderInlineStart: `${NIB} solid transparent`,
+} as const;

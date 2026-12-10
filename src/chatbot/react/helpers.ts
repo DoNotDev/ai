@@ -2,26 +2,19 @@
 
 /**
  * @fileoverview Chat widget helpers
- * @description Pure helpers of the chat widget: which message holds the live menu, the reply
- * each answered menu shows picked, the welcome layout's
- * condition, the menus' roving tab stop and arrow keys, live-announcement source,
- * facts comparison, link splitting, plain-text transcript and its file name, the typing pace of bot messages, and the WhatsApp-like transcript layout (sender groups,
- * day pills, ticks, reply buttons or list). No React, no DOM.
+ * @description Pure helpers of the chat widget: the texts a message shows, live-announcement
+ * source, link splitting, plain-text transcript and its file name,
+ * the typing pace of bot messages (read by the store, which holds a new bot message back for it:
+ * one `loading`, owner rule 2026-12-10), and the WhatsApp-like transcript layout (sender groups,
+ * ticks). No React, no DOM.
  *
- * @version 0.1.0
+ * @version 0.3.0
  * @since 0.3.3
  * @author AMBROISE PARK Consulting
  */
 
-import { BREAKPOINT_THRESHOLDS, CHAT_REPLY_BUTTONS_MAX } from '@donotdev/core';
-import type {
-  ChatFacts,
-  ChatOutput,
-  ChatText,
-  ChatTextParam,
-} from '@donotdev/core';
-
-import type { ChatEngineState, ChatMessage } from '../types';
+import { BREAKPOINT_THRESHOLDS, handleError } from '@donotdev/core';
+import type { ChatMessage } from '@donotdev/core';
 
 /**
  * Media query of the compact (phone) layout: full-screen panel, `device` `phone`. Below the
@@ -33,75 +26,13 @@ export const COMPACT_QUERY = `(max-width: ${BREAKPOINT_THRESHOLDS.tablet - 1}px)
 /** Media query of touch screens: Enter adds a line (the send button sends). */
 export const TOUCH_QUERY = '(pointer: coarse)';
 
-/** Live values of tenant texts, by placeholder name (formatted amounts, lists to join). */
-export type ChatTextParams = Readonly<Record<string, ChatTextParam>>;
-
 /**
- * Id of the message whose menu is live: the last bot message of the current node, only while the
- * engine waits for input. Menus stay tappable (D5: an answered one folds to its pick, « Change
- * answer » opens it again).
+ * The texts a message shows, in order: its own text (the server's, or the visitor's), then its
+ * content's text. A store error and cards are not texts.
  */
-export function getActiveMessageId(state: ChatEngineState): string | null {
-  if (state.status !== 'waiting' || state.currentNodeId === null) return null;
-  for (let i = state.messages.length - 1; i >= 0; i--) {
-    const message = state.messages[i]!;
-    if (message.actor === 'bot' && message.nodeId === state.currentNodeId) {
-      return message.id;
-    }
-  }
-  return null;
-}
-
-/**
- * The reply each answered menu shows picked (W4, owner 2026-12-05): menu message id → the latest
- * picked choice id. A pick (a visitor message with `choiceId`, on the message's node) marks the
- * menu message it was pressed on (`menuMessageId`: a menu node shown twice keeps each pick on its
- * own copy), else (older transcripts, stored turns) the latest message before it of that node
- * whose replies showed that reply; a later pick on the same menu replaces the earlier one
- * (« Change answer »: one answer per menu, never two contradicting ticks). Computed from the
- * transcript alone, so a restored conversation keeps its marks.
- *
- * @param messages - Transcript
- * @returns Latest picked choice id by menu message id
- */
-export function getChoicePicks(messages: readonly ChatMessage[]): ReadonlyMap<string, string> {
-  const picks = new Map<string, string>();
-  messages.forEach((pick, index) => {
-    if (pick.actor !== 'user' || pick.choiceId === undefined) return;
-    for (let i = index - 1; i >= 0; i -= 1) {
-      const message = messages[i]!;
-      if (message.actor !== 'bot' || message.nodeId !== pick.nodeId) continue;
-      if (pick.menuMessageId !== undefined && message.id !== pick.menuMessageId) continue;
-      const showed = message.outputs.some(
-        (output) =>
-          output.type === 'choices' &&
-          output.choices.some((choice) => choice.id === pick.choiceId)
-      );
-      if (!showed) continue;
-      picks.set(message.id, pick.choiceId);
-      return;
-    }
-  });
-  return picks;
-}
-
-/**
- * Whether the window shows its welcome layout (W7, owner 2026-12-05): the visitor has not acted
- * yet in this conversation (no visitor message: no pick, no typed text), and every bot message so
- * far is text and replies only (cards, an action, a
- * lookup or an error need the transcript). An empty transcript (the first
- * message is still being typed) counts: the welcome shows the typing dots.
- *
- * @param messages - Transcript as the visitor sees it
- * @returns True while the welcome layout replaces the transcript
- */
-export function isWelcomeState(messages: readonly ChatMessage[]): boolean {
-  return messages.every(
-    (message) =>
-      message.actor === 'bot' &&
-      message.outputs.every(
-        (output) => output.type === 'text' || output.type === 'choices'
-      )
+export function textsOf(message: ChatMessage): string[] {
+  return [message.text, message.content?.text].filter(
+    (text): text is string => typeof text === 'string' && text !== ''
   );
 }
 
@@ -130,13 +61,27 @@ export function transcriptFileName(
 }
 
 /**
- * True when a message shows something in the transcript: an action alone shows nothing, nor does
- * a menu pick (`choiceId`: it shows as a mark on the menu's reply, no visitor bubble).
+ * True when a message shows something in the transcript: a text, an error, a task, a completed
+ * write's « Anything else? », cards, links, buttons, or a live part (a step, a summary, buttons on
+ * offer).
  */
 export function isShownMessage(message: ChatMessage): boolean {
-  if (message.choiceId !== undefined) return false;
-  return message.outputs.some((output) => output.type !== 'action');
+  return (
+    textsOf(message).length > 0 ||
+    (message.actions?.length ?? 0) > 0 ||
+    message.live !== undefined ||
+    message.error !== undefined ||
+    message.followUp === true ||
+    message.task !== undefined ||
+    message.content?.cards !== undefined ||
+    message.content?.links !== undefined
+  );
 }
+
+/** Logs a failure of the bot's own code (a store action that threw: a bug, never a server answer). */
+export const reportChatbotError = (error: unknown): void => {
+  handleError(error, { userMessage: 'Chatbot: an action failed' });
+};
 
 /** Local calendar day of an ISO instant (`2026-11-30`): transcript file names, History's rows. */
 export function chatDayKey(iso: string): string {
@@ -175,8 +120,9 @@ export function getMessageLayouts(
 }
 
 /**
- * Delivery ticks of a visitor message (WhatsApp): `pending` (clock) until its turn is saved,
- * `saved` (one tick), `answered` (two ticks) once saved and a bot message with content follows.
+ * Delivery ticks of a visitor message (WhatsApp): `pending` (clock) until the server logged it
+ * (its `seq`, from a route or call result), `saved` (one tick), `answered` (two ticks) once saved
+ * and a bot message with content follows.
  */
 export type ChatTicks = 'pending' | 'saved' | 'answered';
 
@@ -191,44 +137,49 @@ export function getTicks(
   messages: readonly ChatMessage[],
   index: number
 ): ChatTicks {
-  if (messages[index]?.saved !== true) return 'pending';
-  for (let i = index + 1; i < messages.length; i += 1) {
-    const message = messages[i]!;
-    if (
-      message.actor === 'bot' &&
-      message.outputs.some((o) => o.type !== 'action' && o.type !== 'pending')
-    ) {
-      return 'answered';
-    }
-  }
-  return 'saved';
+  if (messages[index]?.seq === undefined) return 'pending';
+  return messages
+    .slice(index + 1)
+    .some((message) => message.actor === 'bot' && isShownMessage(message))
+    ? 'answered'
+    : 'saved';
+}
+
+/** The visitor's latest press of a message's buttons. */
+export interface ChatPick {
+  /** Index of the pressed button in the message's `actions`. */
+  index: number;
+  /** The press's visitor message (its bubble carries the pencil that brings the buttons back). */
+  messageId: string;
 }
 
 /**
- * How choices show under a bot message (WhatsApp interactive messages): up to
- * `CHAT_REPLY_BUTTONS_MAX` (3) as reply buttons, more as one button opening a list.
+ * The latest press of each answered message's buttons, by that message's id: its buttons hide,
+ * the press's bubble carries the pencil (D5, W4).
+ *
+ * @param messages - Transcript
+ * @returns Picks by the id of the message whose button was pressed
  */
-export function getChoiceLayout(count: number): 'buttons' | 'list' {
-  return count <= CHAT_REPLY_BUTTONS_MAX ? 'buttons' : 'list';
-}
-
-/** Text outputs of a message, in order. */
-export function textsOf(outputs: readonly ChatOutput[]): ChatText[] {
-  const texts: ChatText[] = [];
-  for (const output of outputs) {
-    if (output.type === 'text' || output.type === 'error') {
-      texts.push(output.text);
+export function getChoicePicks(messages: readonly ChatMessage[]): ReadonlyMap<string, ChatPick> {
+  const picks = new Map<string, ChatPick>();
+  for (const message of messages) {
+    if (message.actor === 'user' && message.pressed) {
+      picks.set(message.pressed.messageId, {
+        index: message.pressed.index,
+        messageId: message.id,
+      });
     }
   }
-  return texts;
+  return picks;
 }
 
 /**
- * Typing pace of the web window (owner decision 2026-12-02, C3): a bot message never appears
+ * Typing pace of the chat (owner decision 2026-12-02, C3): a bot message never appears
  * instantly; the typing dots show first, for a time that grows with its text (Gnewuch et al.,
  * ECIS 2018: dynamic delays raise satisfaction over instant answers), `baseMs + perCharMs` per
- * character, kept between `minMs` and `maxMs`. The engine is untouched: other channels (MCP,
- * headless UIs) stay instant.
+ * character, kept between `minMs` and `maxMs`. The store holds the message back that long (its
+ * `view`: `useChatbot`'s `messages` and `loading`); the server and its other channels (MCP) stay
+ * instant.
  */
 export const CHAT_PACE = {
   minMs: 1000,
@@ -238,24 +189,18 @@ export const CHAT_PACE = {
 } as const;
 
 /**
- * Typing time of one message: `0` for the visitor's, a message that shows nothing (an action
- * alone), a lookup still pending (its bubble shows its own dots) and an error (it follows real
- * work); else {@link CHAT_PACE} on the length of its translated texts.
+ * Typing time of one message: `0` for the visitor's, a message that shows nothing and an error
+ * (it follows real work); else {@link CHAT_PACE} on the length of its texts (buttons alone: the
+ * minimum).
  *
  * @param message - Transcript message
- * @param translate - Tenant text to the visitor's language
  * @returns Milliseconds of typing dots before it shows
  */
-export function getPaceDelay(
-  message: ChatMessage,
-  translate: (text: ChatText) => string
-): number {
+export function getPaceDelay(message: ChatMessage): number {
   if (message.actor !== 'bot' || !isShownMessage(message)) return 0;
-  if (message.outputs.some((o) => o.type === 'pending' || o.type === 'error')) {
-    return 0;
-  }
+  if (message.error !== undefined) return 0;
   let chars = 0;
-  for (const text of textsOf(message.outputs)) chars += translate(text).length;
+  for (const text of textsOf(message)) chars += text.length;
   return Math.min(
     CHAT_PACE.maxMs,
     Math.max(CHAT_PACE.minMs, CHAT_PACE.baseMs + chars * CHAT_PACE.perCharMs)
@@ -264,15 +209,10 @@ export function getPaceDelay(
 
 /**
  * Whether a message shows the moment it exists, with no typing dots: the visitor's own (sent, it
- * shows, like WhatsApp) and a bot message that does something (an `action` output: the login
- * sheet, the cart, a hand-over open at once, so their message shows with them; owner 2026-12-02).
- * Decided by the message's outputs, never by a prop or the tree.
+ * shows, like WhatsApp), the launcher's hint (already read) and a bot message that shows nothing.
  */
 function isInstantMessage(message: ChatMessage): boolean {
-  return (
-    message.actor === 'user' ||
-    message.outputs.some((output) => output.type === 'action')
-  );
+  return message.actor === 'user' || message.hint === true || !isShownMessage(message);
 }
 
 /**
@@ -326,35 +266,28 @@ export function getShownCount(times: readonly number[], now: number): number {
 export interface ChatAnnouncement {
   /** Id of the last message; changes when something new is announced. */
   id: string;
-  texts: ChatText[];
+  texts: string[];
 }
 
 /**
- * Source of the live announcement, or `null` while the engine runs (a node is not finished)
- * or when there is nothing new to say. Announces every bot text after the last user message.
+ * Source of the live announcement, or `null` while the bot types or when there is nothing new
+ * to say. Announces every bot text after the last user message.
  */
 export function getAnnouncement(
   messages: readonly ChatMessage[],
-  status: ChatEngineState['status']
+  typing: boolean
 ): ChatAnnouncement | null {
-  if (status === 'running' || status === 'idle') return null;
+  if (typing) return null;
   const last = messages[messages.length - 1];
   if (!last || last.actor !== 'bot') return null;
-  const texts: ChatText[] = [];
+  const texts: string[] = [];
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]!;
     if (message.actor !== 'bot') break;
-    texts.unshift(...textsOf(message.outputs));
+    texts.unshift(...textsOf(message));
   }
   if (texts.length === 0) return null;
   return { id: last.id, texts };
-}
-
-/** Compares two fact sets by value. */
-export function sameFacts(a: ChatFacts, b: ChatFacts): boolean {
-  const keysA = Object.keys(a);
-  if (keysA.length !== Object.keys(b).length) return false;
-  return keysA.every((key) => Object.hasOwn(b, key) && a[key] === b[key]);
 }
 
 /** A piece of bot text: plain, or a link to render as an anchor. */
@@ -390,8 +323,6 @@ export function splitLinks(text: string): ChatTextPart[] {
 
 /** Labels and formatters {@link buildTranscript} needs (already translated). */
 export interface ChatTranscriptLabels {
-  /** Translates a tenant text. */
-  tt: (text: ChatText) => string;
   botName: string;
   youName: string;
   /** "3 results" line for a `cards` output. */
@@ -401,9 +332,8 @@ export interface ChatTranscriptLabels {
 }
 
 /**
- * Plain-text transcript of a conversation: one `[time] Speaker: text` line per text, the
- * visitor's picks and typed messages, a count line per result list. Live menus, actions and
- * pending lines are left out.
+ * Plain-text transcript of a conversation: one `[time] Speaker: text` line per text (the
+ * visitor's presses and typed messages included), a count line per result list.
  */
 export function buildTranscript(
   messages: readonly ChatMessage[],
@@ -414,24 +344,9 @@ export function buildTranscript(
     const speaker = message.actor === 'user' ? labels.youName : labels.botName;
     const line = (text: string) =>
       lines.push(`[${labels.time(message.at)}] ${speaker}: ${text}`);
-    for (const output of message.outputs) {
-      switch (output.type) {
-        case 'text':
-        case 'error':
-          line(labels.tt(output.text));
-          break;
-        case 'userText':
-          line(output.value);
-          break;
-        case 'cards':
-          line(labels.results(output.items.length));
-          break;
-        case 'choices':
-        case 'action':
-        case 'pending':
-          break;
-      }
-    }
+    textsOf(message).forEach(line);
+    const cards = message.content?.cards;
+    if (cards) line(labels.results(cards.items.length));
   }
   return lines.join('\n');
 }

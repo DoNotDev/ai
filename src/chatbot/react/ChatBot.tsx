@@ -2,150 +2,271 @@
 // packages/features/ai/src/chatbot/react/ChatBot.tsx
 
 /**
- * @fileoverview ChatBot (the published bot, SSOT component)
- * @description The bot of the app, from its config: `appConfig.ai.chatbot` names the bot; the
- * framework mounts the bot on every page (`ChatBotMount`: the launcher in the server HTML, this
- * runtime loaded on intent, `@donotdev/ui` layouts). It reads the
- * audiences the visitor reaches (the bot's `contract.audiences` rules checked with
- * `can.navigate`, `@donotdev/auth` when installed; without it every visitor is `public`), the
- * app's registered host (`registerChatbotHost`), and the visitor's release through the CRUD
- * layer (the cut of the highest level they reach in the latest version, their language: read in
- * the browser once the session is known, never during the server render, so a prerendered or
- * cached page never carries a stale release; row-level security serves only the rows whose rule
- * they pass); checks the host against the
- * release's contract; renders the widget (or only runs the engine: `ui: 'headless'`). The bot
- * lives in its store (`useChatbotStore`, `botRuntime.ts`): this component hands it React's
- * inputs once per render (`feedChatbot`: config, session, host, the release rows read) and
- * renders from it; the engine is created and opened once per visitor, release and reload, never
- * per mount (the layouts' remount at a sign-in reopens nothing). Turns are saved in batches through CRUD creates (unconfirmed ones wait in the store's
- * stash, shared by the browser's tabs, for the next page; each visitor bubble shows its tick once
- * its turn is saved); typed text goes to the app's route function when the release lets the
- * visitor type (free text, a `prompt` step, or a `propose` step, whose searches go to the app's
- * proposals function `chatbot-propose`). Conversations (owner 2026-12-07 and 2026-12-08,
- * CHATBOT.md section 10): a signed-in visitor's live on the server only (their latest one
- * continues on any device, with the new release's welcome when their audience changed; History
- * lists the past ones; a sign-in saves the queued turns, claims the guest conversation through `chatbot-claim`,
- * clears its copy and continues it with the new release's welcome below); a guest's lives in the
- * browser (the store's `localStorage` part, every tab, cleared 30 minutes after its last turn).
- * The header's New saves the queued turns, then restarts (turns are kept). The contract's
- * first hand-over action (`handoff`) is what the engine's one hand-over step runs (`@contact`,
- * `contactAction`), on a press of a hand-over button (a tree reply to `@contact`, or the one an
- * out-of-scope message, the reserved `contact` intent, a blocked visitor or a missing step
- * offers). The app's name (`appConfig.app.name`) is the `{{app}}`
- * live value of every bot text.
+ * @fileoverview ChatBot (the app's bot, mounted by the framework)
+ * @description The browser side of the app's bot (`appConfig.ai.chatbot`): it feeds the headless
+ * store (`useChatbotStore`) and renders the panel; everything the visitor may use comes from the
+ * server through the store. Loaded on intent by `ChatBotMount` (whose launcher is in the server
+ * HTML). Once per page it configures the store from the app's host (`registerChatbotHost`: its
+ * browser handlers, the hand-over e-mail as the `contact` handler) and the app (the callable
+ * transport of the `ai` function, the visitor's language, the page). On every render it hands
+ * the store the visitor's account id (`setUser`) and the window's state (`open` reads the
+ * server's list, `close` starts the unread count). A browser capability's handler runs only on
+ * the visitor's press, after the panel closed (every chat action closes it).
  *
- * Failure is graceful: off (no config) or `ui: 'none'`, nothing renders; on but failing (no
- * release, a failed read, a host that does not implement the contract), nothing renders, the
- * page is unaffected, the real cause is logged once (`handleError`) and the bot's status is
- * `error` (`useChatbot('status')`).
+ * The panel (`ChatWindow`, loaded on the first open) is portalled to `<body>`; phone: a
+ * full-screen modal; wider: docked beside the page (navigation keeps it open). The host's teaser
+ * (once per browser session, never once a conversation exists) is handed to the launcher;
+ * clicked, it opens the panel and presses its `start` button. On screen when the panel opens, its
+ * text is the conversation's first bot message, as the visitor read it, before the welcome (W8). `ui: 'headless'`: the store runs,
+ * nothing renders (the app's UI uses `useChatbot`).
  *
- * @version 0.4.0
+ * @version 0.5.0
  * @since 0.3.3
  * @author AMBROISE PARK Consulting
  */
 
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import {
+  Suspense,
+  lazy,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import { createPortal } from 'react-dom';
 
-import { useAIConfig, useAppConfig } from '@donotdev/core';
-import type { AIChatbotConfig } from '@donotdev/core';
-import { useCrudList } from '@donotdev/crud';
+import { useAIConfig } from '@donotdev/core';
+import type { Action, AIChatbotConfig } from '@donotdev/core';
 
-import { chatbotReleaseEntity } from '../../entities';
-import { chatVisitorAudiences } from '../audience';
+import { CHAT_CONTACT } from '../store/types';
+import type { ChatHint } from '../store/types';
+import { createChatHandoff } from '../handoff';
 import { getChatbotHostHook, getChatbotLauncher } from '../host';
-import { chatReleaseQuery } from '../storage';
-import { useChatbotStore } from '../useChatbot';
-import { chatReleaseKey, feedChatbot, leaveChatbot } from './botRuntime';
-import { ChatWidgetView } from './ChatWidget';
+import type { ChatbotHost } from '../host';
+import { useChatbotStore } from '../store/store';
+import { createCallableTransport } from '../store/transport';
+import type { ChatLauncherTeaser } from './ChatLauncher';
+import { defaultChatAvatar } from './ChatLauncher';
+import { COMPACT_QUERY } from './helpers';
+import { loadChatWindow } from './loadChatWindow';
 import { useChatShell } from './shell';
-import { useChatbotVisitor } from './visitor';
+import { useMediaMatch } from './useMediaMatch';
+import { useChatbotUserId } from './visitor';
 
-// Browser-only switch: false during the server render and the hydration pass, true after.
+/** The panel's module, loaded on the first open. */
+const ChatWindow = lazy(loadChatWindow);
+
+// Client-only rendering: the panel is portalled to <body> (fixed on screen whatever the page's
+// transforms or overflow), so nothing renders on the server and the hydrated tree always matches.
 const subscribeNever = () => () => {};
 const onClient = () => true;
 const onServer = () => false;
 
-/** The running bot of `config`: React's inputs handed to the store, the widget rendered from it. */
-function ChatBotRuntime({ config }: { config: AIChatbotConfig }) {
-  const { bot } = config;
-  const appName = useAppConfig('name');
+/** `sessionStorage` key marking the teaser as already shown (one bot per app). */
+const TEASER_STORAGE_KEY = 'dndev-chatbot-teaser';
+
+/** Default header text. */
+const DEFAULT_TITLE = 'ai:chatbot.defaults.title';
+
+/** What the launcher (`ChatBotMount`) takes from the running bot. */
+export interface ChatBotProps {
+  /** The teaser bubble to draw above the launcher, or null. */
+  onTeaser: (teaser: ChatLauncherTeaser | null) => void;
+  /** The real panel is on screen: the launcher's placeholder panel gives way to it. */
+  onPanelMounted: (mounted: boolean) => void;
+}
+
+/** The running bot of `config`: the store fed, the panel rendered from it. */
+function ChatBotRuntime({
+  config,
+  onTeaser,
+  onPanelMounted,
+}: ChatBotProps & { config: AIChatbotConfig }) {
   const shell = useChatShell();
-  const { language, i18n } = shell.useTranslation();
-  const visitor = useChatbotVisitor();
+  const { t, language } = shell.useTranslation('ai');
   // Registered before the first render (module load): the same hook for the whole mount.
   const [useHost] = useState(getChatbotHostHook);
   const host = useHost();
+  const userId = useChatbotUserId();
   const open = shell.useOpen();
-  const levels = chatVisitorAudiences(config.contract?.audiences, visitor.passes);
-  const namespace = useChatbotStore((state) => state.shown?.release.namespace);
-  const { t } = shell.useTranslation(namespace);
-  // In the browser only, once the session is known (a prerendered or cached page never carries
-  // the release of its build time; `staleTime: 0` refetches on mount). Read once per set of
-  // levels: kept by the store from then on (the query disabled).
-  const inBrowser = useSyncExternalStore(subscribeNever, onClient, onServer);
-  const kept = useChatbotStore(
-    (state) => state.read?.key === chatReleaseKey(bot, language, levels)
-  );
-  const list = useCrudList(chatbotReleaseEntity, {
-    queryOptions: chatReleaseQuery(bot, language, levels),
-    clientSort: null,
-    enabled: inBrowser && visitor.ready && !kept,
-    staleTime: 0,
+  const store = useChatbotStore;
+
+  // What the store's services read when called: the latest render's.
+  const latest = useRef<{ host: ChatbotHost; language: string; t: typeof t }>({
+    host,
+    language,
+    t,
   });
-  // A cached copy being refetched is not an answer yet (it may be a stale empty one).
-  const reading = !kept && (!inBrowser || list.loading || list.fetching);
-  useEffect(() =>
-    feedChatbot({
-      config,
-      visitor,
-      levels,
-      language,
-      i18n,
-      rows: reading ? undefined : list.items,
-      readError: list.error ?? null,
-      host,
-      appName,
-      t,
-      shell,
-      open,
-    })
-  );
-  useEffect(() => leaveChatbot, []);
-  const shown = useChatbotStore((state) => state.shown !== null);
-  if (!shown) return null;
-  return (
-    <ChatWidgetView
-      {...host.widget}
-      cards={host.cards}
-      launcher={false}
-      avatar={getChatbotLauncher().avatar}
-      headless={config.ui === 'headless'}
-    />
+  latest.current = { host, language, t };
+
+  // Configured once per page, before any effect (the services read `latest`).
+  useState(() => {
+    const handoff = (args: Readonly<Record<string, unknown>>) => {
+      const given = latest.current.host.handoff;
+      if (!given) throw new Error('[ChatBot] no hand-over e-mail: give `handoff` in the chatbot host');
+      createChatHandoff(given, latest.current.t, () => store.getState().contextId)(args);
+    };
+    store.getState().configure({
+      transport: createCallableTransport(),
+      language: () => latest.current.language,
+      context: () => ({ page: window.location.pathname }),
+      browser: (name) => {
+        const handler =
+          latest.current.host.browser?.[name] ?? (name === CHAT_CONTACT ? handoff : undefined);
+        if (!handler) return undefined;
+        // every chat action closes the panel (the page it opens takes the visitor)
+        return (args) => {
+          shell.setOpen(false);
+          handler(args);
+        };
+      },
+    });
+    return null;
+  });
+
+  // The visitor's account (undefined while the session loads).
+  useEffect(() => {
+    if (userId !== undefined) void store.getState().setUser(userId);
+  }, [userId, store]);
+
+  // The window: open reads the server's list (with the hint the visitor saw, its buttons
+  // included, then presses a teaser's start), close starts the unread count.
+  const pendingStart = useRef<Action | null>(null);
+  /** The teaser (text, buttons titled) while it is on screen: the hint the conversation opens with (W8). */
+  const hint = useRef<ChatHint | null>(null);
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (open) {
+      wasOpen.current = true;
+      const seen = hint.current ?? undefined;
+      hint.current = null;
+      void store
+        .getState()
+        .open(seen)
+        .then(() => {
+          const start = pendingStart.current;
+          pendingStart.current = null;
+          if (start) void store.getState().choose({ kind: 'action', action: start });
+        });
+    } else if (wasOpen.current) {
+      wasOpen.current = false;
+      store.getState().close();
+    }
+  }, [open, store]);
+
+  // A language change reads the list again in the open window (closed, the next open does): a
+  // welcome the visitor has not answered follows it (the store's `acted` rule).
+  const listLanguage = useRef(language);
+  useEffect(() => {
+    if (listLanguage.current === language) return;
+    listLanguage.current = language;
+    if (open) void store.getState().open();
+  }, [language, open, store]);
+
+  const headless = config.ui === 'headless';
+  const {
+    title = DEFAULT_TITLE,
+    teaser,
+    defaultOpen = false,
+    dictation = true,
+    transcript = false,
+  } = host.widget ?? {};
+
+  // `defaultOpen`: open once, on mount.
+  useEffect(() => {
+    if (defaultOpen && !headless) shell.setOpen(true);
+  }, [defaultOpen, headless, shell]);
+
+  // Docked beside the page (not the phone's full-screen panel): the host keeps it open on navigation.
+  const compact = useMediaMatch(COMPACT_QUERY);
+  useEffect(() => {
+    shell.setDocked(!compact);
+  }, [compact, shell]);
+
+  // Teaser: once per browser session, never once a conversation exists; the delay counts from the page load.
+  const [teaserShown, setTeaserShown] = useState(false);
+  const conversationLive = useChatbotStore((s) => s.messages.length > 0);
+  const teaserDelay = teaser?.delayMs;
+  useEffect(() => {
+    if (headless || teaserDelay === undefined || open || conversationLive) return;
+    if (window.sessionStorage.getItem(TEASER_STORAGE_KEY) !== null) return;
+    const timer = window.setTimeout(
+      () => {
+        window.sessionStorage.setItem(TEASER_STORAGE_KEY, '1');
+        setTeaserShown(true);
+      },
+      Math.max(0, teaserDelay - performance.now())
+    );
+    return () => window.clearTimeout(timer);
+  }, [headless, teaserDelay, open, conversationLive]);
+  if (open && teaserShown) setTeaserShown(false);
+
+  const teaserText = teaser && teaserShown ? t(teaser.text) : null;
+  if (!open)
+    hint.current =
+      teaserText === null
+        ? null
+        : {
+            text: teaserText,
+            ...(teaser?.actions
+              ? {
+                  actions: teaser.actions.map((a) =>
+                    a.title ? { ...a, title: t(a.title) } : a
+                  ),
+                }
+              : {}),
+          };
+  const teaserStart = useRef(teaser?.start);
+  teaserStart.current = teaser?.start;
+  useEffect(() => {
+    if (teaserText === null) return onTeaser(null);
+    onTeaser({
+      text: teaserText,
+      onOpen: () => {
+        pendingStart.current = teaserStart.current ?? null;
+        shell.setOpen(true);
+      },
+      onDismiss: () => setTeaserShown(false),
+    });
+    return () => onTeaser(null);
+  }, [teaserText, onTeaser, shell]);
+
+  // The panel's module loads on the first open and stays mounted.
+  const [windowLoaded, setWindowLoaded] = useState(open);
+  if (open && !windowLoaded) setWindowLoaded(true);
+  const panelId = `chatbot-panel-${useId()}`;
+  const mounted = useSyncExternalStore(subscribeNever, onClient, onServer);
+
+  if (!mounted || headless || !windowLoaded) return null;
+  return createPortal(
+    <Suspense fallback={null}>
+      <ChatWindow
+        open={open}
+        panelId={panelId}
+        onOpenChange={(next) => shell.setOpen(next)}
+        onMounted={onPanelMounted}
+        title={title}
+        avatar={getChatbotLauncher().avatar ?? defaultChatAvatar}
+        cards={host.cards}
+        steps={host.steps}
+        dictation={dictation}
+        transcript={transcript}
+      />
+    </Suspense>,
+    document.body
   );
 }
 
 /**
- * The app's bot, from `appConfig.ai.chatbot` (the framework mounts it on every page; an app
- * never renders it itself). Renders nothing without that entry, with `ui: 'none'`, on the
- * server, before the first release is read, and when the bot cannot run (the cause is logged
- * once). The bot is its store's: a remount (the layouts' client tree at a sign-in, React's
- * development double effects) reads nothing again and reopens nothing. On a user change
- * (sign-in, sign-out, the levels they reach, language) the widget stays on the last tree, busy
- * (launcher disabled, typing dots), with the facts it was shown for, until the new visitor's
- * release is read and `userChangeDelayMs` passed; the store then moves the bot to a new engine
- * on it and opens the conversation by the rules of CHATBOT.md section 10 (Conversations).
- * `ui: 'headless'`: the bot runs and renders nothing; the app's UI uses `useChatbot`.
+ * The app's bot, from `appConfig.ai.chatbot` (the framework mounts it through `ChatBotMount`; an
+ * app never renders it itself). Renders nothing without that entry or with `ui: 'none'`.
  *
- * @returns The widget, or nothing
- *
- * @example
- * ```ts
- * // src/config/app.ts
- * export const appConfig: AppConfig = { ai: { chatbot: { bot: 'shop', contract: SHOP_BOT_CONTRACT } } };
- * ```
+ * @param props - What the launcher takes from the running bot
+ * @returns The panel, or nothing
  */
-export function ChatBot() {
+export function ChatBot(props: ChatBotProps) {
   const config = useAIConfig()?.chatbot;
   if (!config || config.ui === 'none') return null;
-  return <ChatBotRuntime config={config} />;
+  return <ChatBotRuntime config={config} {...props} />;
 }
