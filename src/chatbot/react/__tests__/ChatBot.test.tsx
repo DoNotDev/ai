@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 // packages/features/ai/src/chatbot/react/__tests__/ChatBot.test.tsx
 // The widget on the store, against a fake transport of the `ai` function: the welcome, typed
-// routing, a writing flow up to [Envoyer], a server question (`input_required`), [Annuler], a
+// routing, the window mounted once the first list is in (its header final from its first frame,
+// the placeholder panel until then), a writing flow up to [Envoyer], a server question (`input_required`), [Annuler], a
 // rating, History with its ratings, a browser capability shown as a button and run only by the
 // visitor's press, menus under their message with the press's pencil, delivery ticks, a failure
 // as the bot's bubble, the typing limit notice, and what the window offers while the bot works
@@ -22,20 +23,30 @@ import type {
 } from '@donotdev/core';
 
 const fake = vi.hoisted(() => ({
+  /** Replaces the list's capabilities. */
+  capabilities: null as null | CapabilityCard[],
   route: null as null | ((text: string) => RouteResult | Promise<RouteResult>),
   call: null as null | ((name: string, body: CapabilityCall) => CapabilityResult | Promise<CapabilityResult>),
   calls: [] as { name: string; body: CapabilityCall; key: string | undefined }[],
   routes: [] as string[],
+  /** Held: the list read waits for it (the server's first list still on its way). */
+  listGate: null as null | Promise<void>,
+  /** The list read fails with it (the `ai` function down). */
+  listError: null as null | Error,
 }));
 
 vi.mock('../../store/transport', () => ({
   createCallableTransport: () => ({
-    list: async (r: { contextId: string | null }): Promise<ListResult> => listOf(r.contextId ?? 'ctx-1'),
+    list: async (r: { contextId: string | null }): Promise<ListResult> => {
+      if (fake.listGate) await fake.listGate;
+      if (fake.listError) throw fake.listError;
+      return listOf(r.contextId ?? 'ctx-1');
+    },
     route: async (r: { text: string }): Promise<RouteResult> => {
       fake.routes.push(r.text);
       return fake.route
         ? fake.route(r.text)
-        : { outcome: 'clarify', text: 'Sorry?', actions: [], typing: true };
+        : { outcome: 'offtopic', text: 'Sorry?', actions: [], typing: true };
     },
     call: async (name: string, body: CapabilityCall, key?: string): Promise<CapabilityResult> => {
       fake.calls.push({ name, body, key });
@@ -109,7 +120,7 @@ const rate: CapabilityCard = {
 function listOf(contextId: string): ListResult {
   return {
     contextId,
-    capabilities: [problem, orders, openCart, history, rate],
+    capabilities: fake.capabilities ?? [problem, orders, openCart, history, rate],
     welcome: { text: 'Hello', actions: [{ name: 'problem' }, { name: 'openCart' }] },
     typing: true,
     settings: { invalidAnswerLimit: 3, textMax: 300, historyItemsMax: 3, historyTextMax: 100, formats: {} },
@@ -154,15 +165,18 @@ async function openBot() {
 }
 
 beforeEach(() => {
-  registerChatbotLauncher({ label: 'l', avatar: () => null, preloadAfterMs: 0 });
+  registerChatbotLauncher({ label: 'l', avatar: () => null });
   registerChatbotHost(() => ({
     browser: { openCart: openCartHandler },
     widget: { defaultOpen: true },
   }));
+  fake.capabilities = null;
   fake.route = null;
   fake.call = null;
   fake.calls = [];
   fake.routes = [];
+  fake.listGate = null;
+  fake.listError = null;
   openCartHandler.mockClear();
   window.localStorage.clear();
   useChatbotStore.setState(useChatbotStore.getInitialState(), true);
@@ -184,6 +198,78 @@ describe('ChatBot widget on the store', () => {
     expect(buttons('Report a problem')).toHaveLength(1);
     expect(buttons('Open the cart')).toHaveLength(1);
     expect(document.querySelector('header button[aria-label="chatbot.history.open"]')).not.toBeNull();
+  });
+
+  it('the window waits for the first list behind the placeholder panel: its header is final from its first frame (History never pops in)', async () => {
+    let release!: () => void;
+    fake.listGate = new Promise((resolve) => (release = resolve));
+    const historyShown: boolean[] = [];
+    const record = () => {
+      const header = document.querySelector('[role=dialog] header');
+      if (header) historyShown.push(header.querySelector('button[aria-label="chatbot.history.open"]') !== null);
+    };
+    const observer = new MutationObserver(record);
+    observer.observe(document.body, { subtree: true, childList: true, attributes: true });
+    try {
+      render(withBot(<ChatBotMount />));
+      // the list on its way: the placeholder panel with the dots, no window
+      await waitFor(() => expect(document.querySelector('[aria-busy="true"] [role=img]')).not.toBeNull(), {
+        timeout: 5000,
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 50));
+      });
+      expect(document.querySelector('[role=dialog]')).toBeNull();
+      await act(async () => {
+        release();
+        await fake.listGate;
+      });
+      await waitFor(() => expect(logText()).toContain('Hello'), { timeout: 5000 });
+      record();
+      expect(historyShown.length).toBeGreaterThan(0);
+      expect(historyShown.every(Boolean)).toBe(true);
+      expect(document.querySelector('[aria-busy="true"]')).toBeNull();
+    } finally {
+      observer.disconnect();
+    }
+  });
+
+  it('the first list not read (the function crashed): the window says the assistant is unavailable, with a retry; the retry reads it again', async () => {
+    fake.listError = new DoNotDevError('crashed', 'unknown', { details: { serverCode: 'WORKER_ERROR' } });
+    render(withBot(<ChatBotMount />));
+    await waitFor(() => expect(logText()).toContain('chatbot.unavailable.text'), { timeout: 5000 });
+    // no typing dots: nothing is coming; the field stays closed
+    expect(document.querySelector('[role=dialog] [role=img][aria-label="chatbot.status.typing"]')).toBeNull();
+    expect(document.querySelector<HTMLTextAreaElement>('[role=dialog] textarea')?.disabled).toBe(true);
+    fake.listError = null;
+    await press('chatbot.unavailable.retry');
+    await waitFor(() => expect(logText()).toContain('Hello'), { timeout: 5000 });
+    expect(logText()).not.toContain('chatbot.unavailable.text');
+    expect(buttons('Report a problem')).toHaveLength(1);
+  });
+
+  it('with on-device dictation the empty field shows the mic from the first frame: never a send arrow swapped for it', async () => {
+    const scope = globalThis as { SpeechRecognition?: unknown };
+    scope.SpeechRecognition = class {
+      static available = () => Promise.resolve('available');
+    };
+    const labels = new Set<string>();
+    const record = () => {
+      for (const b of document.querySelectorAll('[role=dialog] button')) {
+        const label = b.getAttribute('aria-label') ?? '';
+        if (label === 'chatbot.send' || label === 'chatbot.dictation.start') labels.add(label);
+      }
+    };
+    const observer = new MutationObserver(record);
+    observer.observe(document.body, { subtree: true, childList: true, attributes: true });
+    try {
+      await openBot();
+      record();
+      expect([...labels]).toEqual(['chatbot.dictation.start']);
+    } finally {
+      observer.disconnect();
+      delete scope.SpeechRecognition;
+    }
   });
 
   /** Mounts the widget with a teaser, waits for its bubble and clicks it: the panel opens on the hint. */
@@ -228,6 +314,128 @@ describe('ChatBot widget on the store', () => {
     expect(logText()).not.toContain('Hello');
   });
 
+  describe('a problem starts from its order', () => {
+    const claim: CapabilityCard = {
+      ...problem,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          purchase: {
+            type: 'string',
+            title: 'Which order?',
+            oneOf: ['o1', 'o2'].map((id) => ({ const: id, title: `Order ${id}` })),
+          },
+          kind: {
+            type: 'string',
+            title: 'Kind',
+            oneOf: [{ const: 'damaged', title: 'Damaged' }, { const: 'missing', title: 'Missing' }],
+            'x-links': [{ title: 'Track the parcel', url: 'https://track.test/2', 'x-when': { purchase: ['o2'], kind: ['missing'] } }],
+          },
+          photos: {
+            type: 'array',
+            title: 'Photos',
+            maxItems: 2,
+            items: { type: 'object', 'x-mcp-file': { accept: ['image/jpeg'], maxSize: 100 } },
+          },
+          note: { type: 'string', title: 'Notes', 'x-required-when': { kind: ['other'] } },
+        },
+        required: ['purchase', 'kind'],
+      },
+      form: true,
+      fill: {},
+    };
+
+    /** The dropdown of a question of the form. */
+    const selectOf = (question: string) =>
+      [...document.querySelectorAll<HTMLElement>('[role=group] [role=combobox]')].find(
+        (el) => el.getAttribute('aria-label') === question
+      )!;
+    /** Opens a question's dropdown and picks `option`, with the keyboard. */
+    const choose = async (question: string, option: string) => {
+      Element.prototype.scrollIntoView ??= () => {};
+      await act(async () => {
+        fireEvent.keyDown(selectOf(question), { key: 'Enter' });
+      });
+      await act(async () => {
+        fireEvent.keyDown([...document.querySelectorAll('[role=option]')].find((el) => el.textContent === option)!, { key: 'Enter' });
+      });
+    };
+
+    it('one form: every question on one card, the sent report, then its answer', async () => {
+      fake.capabilities = [claim];
+      await openBot();
+      await press('Report a problem');
+      await waitFor(() => expect(selectOf('Which order?')).toBeTruthy());
+      const form = document.querySelector<HTMLElement>('[role=group]')!;
+      expect(form.textContent).toContain('Which order?');
+      expect(form.textContent).toContain('Notes (chatbot.step.optional)');
+      expect(buttons('chatbot.step.submit')[0]!.disabled).toBe(false);
+      // too early: what is missing is said, nothing sent
+      await press('chatbot.step.submit');
+      expect(form.querySelectorAll('[role=alert]')).toHaveLength(2);
+      expect(fake.calls).toHaveLength(0);
+
+      await choose('Which order?', 'Order o2');
+      expect(form.querySelector('a')).toBeNull();
+      await choose('Kind', 'Missing');
+      // its tracking is reminded, in a new tab; the form is sent all the same (below)
+      const track = form.querySelector('a')!;
+      expect([track.textContent, track.href, track.target]).toEqual(['Track the parcel', 'https://track.test/2', '_blank']);
+      expect(selectOf('Which order?').textContent).toContain('Order o2');
+      expect(form.querySelectorAll('[role=alert]')).toHaveLength(0);
+      // photos: kept while the rest changes, taken back by a press
+      const photo = new File([new Uint8Array(5)], 'box.jpg', { type: 'image/jpeg' });
+      await act(async () => {
+        fireEvent.change(form.querySelector<HTMLInputElement>('input[type=file]')!, { target: { files: [photo] } });
+      });
+      await waitFor(() => expect(buttons('box.jpgchatbot.picked')).toHaveLength(1));
+      await press('box.jpgchatbot.picked');
+      expect(buttons('box.jpgchatbot.picked')).toHaveLength(0);
+      const note = form.querySelector('textarea')!;
+      await act(async () => {
+        fireEvent.change(note, { target: { value: 'One jar short' } });
+      });
+      expect(note.value).toBe('One jar short');
+      // the send fails: said next to [Envoyer], everything kept for another press
+      fake.call = () => {
+        throw new DoNotDevError('crashed', 'unknown', { details: { serverCode: 'WORKER_ERROR' } });
+      };
+      await press('chatbot.step.submit');
+      await waitFor(() => expect(document.querySelector('[role=group] [role=alert]')?.textContent).toBe('chatbot.error.server'));
+      expect(document.querySelector<HTMLTextAreaElement>('[role=group] textarea')!.value).toBe('One jar short');
+      fake.call = null;
+      fake.calls = [];
+      await press('chatbot.step.submit');
+      await waitFor(() => expect(fake.calls).toHaveLength(1));
+      expect(fake.calls[0]!.body.arguments).toEqual({ purchase: 'o2', kind: 'missing', note: 'One jar short' });
+      await waitFor(() => expect(document.querySelector('[role=group] textarea')).toBeNull());
+      expect(logText()).toContain('One jar short');
+    });
+
+    it("the page's startChat opens the window on the action once the list is in, pressed once", async () => {
+      fake.capabilities = [claim];
+      registerChatbotHost(() => ({ widget: {} }));
+      let release = () => {};
+      fake.listGate = new Promise((resolve) => (release = resolve));
+      render(withBot(<ChatBotMount />));
+      await act(async () => {
+        useOverlayStore.getState().startChat({ name: 'problem', arguments: { purchase: 'o1' } });
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(useChatbotStore.getState().flow).toBeNull();
+      await act(async () => {
+        release();
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      await waitFor(() => expect(useChatbotStore.getState().flow).toMatchObject({ capability: 'problem', arguments: { purchase: 'o1' } }));
+      expect(useOverlayStore.getState().chatStart).toBeNull();
+      // its order is said, not asked
+      await waitFor(() => expect(selectOf('Kind')).toBeTruthy());
+      expect(logText()).toContain('Order o1');
+      expect(selectOf('Which order?')).toBeUndefined();
+    });
+  });
+
   it('typed text is routed: a read-only capability is called and its answer shown', async () => {
     fake.route = () => ({ outcome: 'capability', name: 'orders', confidence: 0.9 });
     fake.call = () => ({ resultType: 'complete', structuredContent: { text: 'Your order shipped' }, _meta: { seq: 2 } });
@@ -262,6 +470,61 @@ describe('ChatBot widget on the store', () => {
       body: { arguments: { text: 'my parcel is damaged', kind: 'damaged' } },
     });
     expect(fake.calls[0]!.key).toEqual(expect.any(String));
+  });
+
+  it('several answers, then photos: one row of actions, [Valider] off until a pick, in the place of [Passer] on an optional step', async () => {
+    fake.capabilities = [
+      {
+        ...problem,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            text: { type: 'string', title: 'What happened?' },
+            items: {
+              type: 'array',
+              title: 'Which items?',
+              items: { type: 'string', oneOf: [{ const: 'a', title: 'Cream' }, { const: 'b', title: 'Serum' }] },
+            },
+            photos: {
+              type: 'array',
+              title: 'Photos',
+              maxItems: 2,
+              items: { type: 'object', 'x-mcp-file': { accept: ['image/jpeg'], maxSize: 100 } },
+            },
+          },
+          required: ['text', 'items'],
+        },
+      },
+    ];
+    fake.route = () => ({ outcome: 'capability', name: 'problem', confidence: 0.9 });
+    await openBot();
+    await type('my parcel is damaged');
+    await waitFor(() => expect(buttons('Cream')).toHaveLength(1));
+    const confirm = () => buttons('chatbot.step.confirm')[0]!;
+    const row = () => buttons('chatbot.step.cancel')[0]!.parentElement!;
+    expect(confirm().disabled).toBe(true);
+    expect(row().contains(confirm())).toBe(true);
+    expect(row().contains(buttons('Cream')[0]!)).toBe(false);
+    await press('Cream');
+    expect(confirm().disabled).toBe(false);
+    await press('chatbot.step.confirm');
+
+    // Photos, optional: [camera] [attach] [Passer] [Annuler] on one row.
+    await waitFor(() => expect(buttons('chatbot.step.skip')).toHaveLength(1));
+    expect(buttons('chatbot.step.confirm')).toHaveLength(0);
+    const inputs = row().querySelectorAll<HTMLInputElement>('input[type=file]');
+    expect(inputs).toHaveLength(2);
+    expect(row().contains(buttons('chatbot.step.skip')[0]!)).toBe(true);
+    const photo = new File([new Uint8Array(5)], 'box.jpg', { type: 'image/jpeg' });
+    await act(async () => {
+      fireEvent.change(inputs[1]!, { target: { files: [photo] } });
+    });
+    expect(buttons('chatbot.step.skip')).toHaveLength(0);
+    expect(row().contains(confirm())).toBe(true);
+    // The photo is taken back: [Passer] again.
+    await press('box.jpgchatbot.picked');
+    expect(buttons('chatbot.step.skip')).toHaveLength(1);
+    expect(buttons('chatbot.step.confirm')).toHaveLength(0);
   });
 
   it('input_required: the server question becomes the next steps, answered by the same pills and [Passer]', async () => {
@@ -462,7 +725,7 @@ describe('ChatBot widget on the store', () => {
     expect(welcome).toHaveLength(2);
     expect(welcome.every((b) => b.disabled)).toBe(true);
     await act(async () => {
-      routed({ outcome: 'clarify', text: 'Sorry?', actions: [{ name: 'orders' }], typing: true });
+      routed({ outcome: 'offtopic', text: 'Sorry?', actions: [{ name: 'orders' }], typing: true });
       await new Promise((r) => setTimeout(r, 20));
     });
     expect(useChatbotStore.getState().busy).toBe(false);

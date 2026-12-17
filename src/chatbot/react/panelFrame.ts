@@ -4,16 +4,18 @@
  * @fileoverview Chat panel frame styles
  * @description The panel's frame (its surface, desktop and phone sizes, header, transcript and
  * typing bar, the bot's bubble and the typing dots' row), shared by the real window (`ChatWindow`,
- * lazy) and the placeholder panel the launcher shows while that window loads (`ChatPanelShell`,
- * in the page bundle): the panel opens at its final size and look with the typing dots where the
+ * lazy), the inline panel (`InlineChatPanel`) and the placeholder panel the launcher shows while
+ * that window loads (`ChatPanelShell`, in the page bundle): the panel opens at its final size and look with the typing dots where the
  * window draws them (owner rule 2026-12-10: the dots or the final message, nothing in between),
- * nothing jumps or fades when the window takes over. Styles only: keep this module free of
- * imports.
+ * nothing jumps or fades when the window takes over. Styles only: its one import is the light
+ * leaf `chatScale`.
  *
- * @version 0.2.0
+ * @version 0.4.0
  * @since 0.3.12
  * @author AMBROISE PARK Consulting
  */
+
+import { chatScaleStyle } from './chatScale';
 
 /**
  * Class on the panel, for the app theme: the panel is a framework floating surface
@@ -21,12 +23,14 @@
  * app gives its chat window its own look by setting those same tokens on this class in its theme;
  * the transcript's wallpaper, the header and typing bar, the visitor's bubbles and the reply
  * buttons' text are `--chat-wallpaper`, `--chat-bar`, `--chat-bubble-in`, `--chat-bubble-out` and `--chat-reply`;
- * the desktop panel's edges toward the page are `--chat-panel-border`.
+ * the desktop panel's edges toward the page are `--chat-panel-border`. The sizes are the bot's own
+ * (`--chat-text`, `--chat-meta`, ...: see {@link chatScaleStyle} in `chatScale.ts`).
  */
 export const PANEL_CLASS = 'dndev-floating dndev-chatbot-panel';
 
 /** Layout only: the look (border, radius, shadow) is the floating surface's. */
 const panelBase = {
+  ...chatScaleStyle,
   position: 'fixed',
   zIndex: 'var(--z-modal)',
   padding: 0,
@@ -85,9 +89,23 @@ export const panelCompactStyle = {
   paddingBlockEnd: 'env(safe-area-inset-bottom)',
 } as const;
 
+/**
+ * Inline panel (`InlineChatPanel`, the admin console's test pane): the same surface and scale in
+ * the page's flow, the docked panel's width at most and its height (at most 80% of the screen),
+ * the floating surface's own border and corners.
+ */
+export const panelInlineStyle = {
+  ...panelBase,
+  position: 'relative',
+  zIndex: 'auto',
+  width: '100%',
+  maxWidth: 'var(--panel-width-lg)',
+  height: 'min(calc(1.75 * var(--panel-width-lg)), 80dvh)',
+} as const;
+
 
 /** Inline padding shared by the transcript and the typing bar: their start edges line up. */
-export const EDGE = 'var(--gap-md)';
+export const EDGE = 'var(--chat-edge)';
 
 /**
  * Header: the chat bar surface (same as the typing bar), no divider. Its end padding is `EDGE`
@@ -100,7 +118,7 @@ export const headerStyle = {
   gap: 'var(--gap-sm)',
   paddingBlock: 'calc(var(--gap-sm) / 2)',
   paddingInlineStart: EDGE,
-  paddingInlineEnd: `calc(${EDGE} - (0.75 * var(--touch-target) - var(--icon-md)) / 2)`,
+  paddingInlineEnd: `calc(${EDGE} - (var(--chat-control) - var(--chat-icon)) / 2)`,
   flex: '0 0 auto',
   background: 'var(--chat-bar)',
 } as const;
@@ -114,8 +132,8 @@ export const avatarSmallStyle = { flex: '0 0 auto', display: 'flex' } as const;
 
 
 export const headerButtonStyle = {
-  width: 'calc(0.75 * var(--touch-target))',
-  height: 'calc(0.75 * var(--touch-target))',
+  width: 'var(--chat-control)',
+  height: 'var(--chat-control)',
   minHeight: 0,
   padding: 0,
   flex: '0 0 auto',
@@ -128,8 +146,8 @@ export const headerButtonStyle = {
  * ✓ and ✕): a touch target, fully rounded.
  */
 export const roundButtonStyle = {
-  width: 'var(--touch-target)',
-  height: 'var(--touch-target)',
+  width: 'var(--chat-control)',
+  height: 'var(--chat-control)',
   minHeight: 0,
   padding: 0,
   justifyContent: 'center',
@@ -161,13 +179,17 @@ export const logStyle = {
 } as const;
 
 /**
- * The messages, pushed to the bottom of the log (no void above the typing bar), still
- * scrollable. Observed: when it grows (an image loads) the latest message stays in view.
+ * The messages, at the bottom of the log (no void above the typing bar), still scrollable. The
+ * box itself fills the log from its top and holds its messages at its end: it never moves when
+ * the typing dots give way to a taller message (the welcome after the dots: no layout shift,
+ * owner rule 2026-12-10), where a box pushed down by an auto margin would move its top up.
+ * Observed: when it outgrows the log (an image loads) the latest message stays in view.
  */
 export const logContentStyle = {
-  marginBlockStart: 'auto',
+  flex: '1 0 auto',
   display: 'flex',
   flexDirection: 'column',
+  justifyContent: 'flex-end',
 } as const;
 
 /** The typing dots' row: a group's first bubble after the visitor, else grouped with the bot's. */
@@ -180,6 +202,25 @@ export const typingRowGroupedStyle = {
   marginBlockStart: 'calc(var(--gap-sm) / 4)',
 } as const;
 
+/**
+ * The typing field's line (`ChatTextField`'s textarea): its text size, line height and block
+ * padding, declared here with {@link FIELD_HEIGHT}, the height they give one line.
+ */
+export const fieldLineStyle = {
+  fontSize: 'var(--font-size-input)',
+  lineHeight: 'var(--line-height)',
+  paddingBlock: 'var(--gap-sm)',
+} as const;
+
+/**
+ * The empty typing field's height: one line of {@link fieldLineStyle}, at least a control's
+ * height. The window's field keeps it to the fraction of a pixel while its text fits one line
+ * (`fitHeight`), and the placeholder panel draws its field at it: the typing bar, so the
+ * transcript's bottom and the typing dots on it, sit where the placeholder drew them when the
+ * window takes over (owner rule 2026-12-10).
+ */
+export const FIELD_HEIGHT = `max(var(--chat-control), calc(${fieldLineStyle.lineHeight} * ${fieldLineStyle.fontSize} + 2 * ${fieldLineStyle.paddingBlock}))`;
+
 /** Typing bar: the chat bar surface (same as the header), no divider. */
 export const inputAreaStyle = {
   padding: `var(--gap-sm) ${EDGE}`,
@@ -187,8 +228,8 @@ export const inputAreaStyle = {
   background: 'var(--chat-bar)',
 } as const;
 
-/** Bubble corner radius: the theme's floating-surface radius. */
-export const BUBBLE_RADIUS = 'var(--radius-floating)';
+/** Bubble corner radius: the bot's own (`--chat-radius`). */
+export const BUBBLE_RADIUS = 'var(--chat-radius)';
 
 /** Bubble card: text on top, attached reply buttons under it, clipped to the bubble's corners. */
 export const bubbleBase = {
@@ -196,7 +237,7 @@ export const bubbleBase = {
   minWidth: 0,
   borderRadius: BUBBLE_RADIUS,
   overflowWrap: 'anywhere',
-  lineHeight: 'var(--line-height)',
+  lineHeight: 'var(--chat-line-height)',
   WebkitTouchCallout: 'none',
 } as const;
 
@@ -212,7 +253,7 @@ export const botBubbleStyle = {
  * The tail's nib: a small right triangle outside the square corner, its flat side on the
  * bubble's top line (WhatsApp). Border triangle on logical sides: it mirrors in right-to-left.
  */
-export const NIB = 'var(--gap-sm)';
+export const NIB = 'var(--chat-gap)';
 export const nibBase = {
   position: 'absolute',
   insetBlockStart: 0,

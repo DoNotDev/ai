@@ -14,9 +14,21 @@ import type { ComponentType, ReactNode } from 'react';
 
 import type { Action, ChatStepView } from '@donotdev/core';
 
-/** Renders one card item of an app-defined kind (`content.cards.kind`). */
+/** A button of a card, as its renderer draws it: the title, the press (runs its capability). */
+export interface ChatCardAction {
+  title: string;
+  press: () => void;
+}
+
+/**
+ * Renders one card item of an app-defined kind (`content.cards.kind`), the way the app wants:
+ * `actions` are the card's buttons (the table's `card.actions` the visitor may press, built from
+ * this item; none in a transcript), `disabled` while the bot works.
+ */
 export type ChatCardRenderer = ComponentType<{
   item: Readonly<Record<string, unknown>>;
+  actions: readonly ChatCardAction[];
+  disabled: boolean;
 }>;
 
 /**
@@ -55,14 +67,14 @@ export type ChatAvatar = (state: {
   speaking: boolean;
   open: boolean;
   placement: 'launcher' | 'header';
-  /** Translates a key (`ns:key` quotes another namespace) in the visitor's language, also in the server HTML. */
+  /** Translates a key (`ns:key` quotes another namespace) in the visitor's language. */
   t: (key: string) => string;
 }) => ReactNode;
 
 /**
  * How the framework widget looks and behaves (`ChatbotHost.widget`), all optional (framework
- * defaults). The launcher's avatar and label are not here: the launcher is in the server HTML,
- * before the host hook runs (`registerChatbotLauncher`).
+ * defaults). The launcher's avatar and label are not here: the page's light code
+ * draws it, without the host hook (`registerChatbotLauncher`).
  */
 export interface ChatBotWidgetOptions {
   /**
@@ -72,7 +84,7 @@ export interface ChatBotWidgetOptions {
   title?: string;
   /**
    * Proactive message: a bubble next to the launcher, `delayMs` after the page loaded, at most
-   * once per browser session (`sessionStorage`), never once a conversation exists. Clicking it
+   * once per browser session (`sessionStorage`), never once the visitor used the chat. Clicking it
    * opens the panel (and presses `teaser.start` when set) on the hint, which replaces the
    * welcome; its close button dismisses it.
    */

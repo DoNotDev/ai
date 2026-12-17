@@ -17,12 +17,16 @@
  * message is drawn whole, as the store built it (owner rule 2026-12-10), its live part with it:
  * the open step as the bot's question with its choices (or the host's step component for its
  * format or field), [Passer] when optional and [Annuler]; the summary before a write as the
- * visitor's answers, each a bubble with its pencil, then [Envoyer] and [Annuler]; the buttons on
- * offer. A text or number answer's pencil edits it in place, inside its bubble (✓ or Enter saves,
+ * visitor's answers, each a bubble with its pencil, then [Envoyer] and [Annuler]; a capability asked
+ * as one form (`ChatForm`); the buttons on offer. A text or number answer's pencil edits it in place, inside its bubble (✓ or Enter saves,
  * ✕ or Escape cancels; owner 2026-12-10); a choice's pencil reopens its step. Every bot message the
  * server numbered (`seq`) has a small 👎 / 👍 pair (D4, D8: icon buttons, `aria-pressed`, the
  * active one marked). A store error is a bot bubble with its text. Links are the bubble's anchors.
- * Cards stack under the message, one row each (at most {@link CHAT_CARDS_MAX}). Bubbles have no
+ * Cards stack under the message, one row each (at most {@link CHAT_CARDS_MAX}), each drawn by the
+ * app's renderer with its buttons (`cards.actions` built from its row: a press runs the capability
+ * like any button; none in a transcript); in a transcript
+ * (`transcript`) a kind the reading app has no renderer for shows its items' labels (`name`,
+ * `title`, else `id`) as lines of the bubble, the group's label first, instead of throwing. Bubbles have no
  * menu and nothing on hover (owner 2026-12-01, C11b): the text is plain selectable text, so the
  * browser's own copy and the phone's text selection work; screen readers get every message from
  * the log. A visually hidden speaker heading names each message for screen readers.
@@ -37,21 +41,34 @@ import type { ReactNode } from 'react';
 import { Check, CheckCheck, Clock3, Pencil, ThumbsDown, ThumbsUp, X } from 'lucide-react';
 
 import { Button, Textarea, VisuallyHidden } from '@donotdev/components';
-import { CHAT_ANSWER_REASONS } from '@donotdev/core';
-import type { ChatMessage, ChatPress, ChatRating, ChatSummaryLine } from '@donotdev/core';
+import { AI_LIMITS } from '@donotdev/core';
+import type {
+  ChatMessage,
+  ChatPress,
+  ChatRating,
+  ChatStepView,
+  ChatSummaryLine,
+} from '@donotdev/core';
 
+import { cardActionsOf } from '../store/answers';
 import { useChatbot } from '../useChatbot';
 import { ChatChoices } from './ChatChoices';
 import type { ChatReply } from './ChatChoices';
+import { ChatForm } from './ChatForm';
+import { ChatLinks, linkStyle } from './ChatLinks';
 import { MAX_HEIGHT, fitHeight } from './ChatTextField';
-import { TOUCH_QUERY, reportChatbotError, splitLinks, textsOf } from './helpers';
+import { FilePicker } from './FilePicker';
+import { TOUCH_QUERY, invalidText, reportChatbotError, splitLinks, textsOf } from './helpers';
 import type { ChatMessageLayout, ChatTicks } from './helpers';
 import { BUBBLE_RADIUS, NIB, botBubbleStyle, botNibStyle, bubbleBase, nibBase } from './panelFrame';
 import { useChatShell } from './shell';
 import type { ChatCardRenderer, ChatStepRenderer } from './types';
 
-/** Most cards a message shows. */
-export const CHAT_CARDS_MAX = 10;
+/**
+ * Most cards a message shows (`AI_LIMITS.CARDS_MAX`). A result's `cards.shown` asks for fewer;
+ * the store already cut the items to it (`shownContent`).
+ */
+export const CHAT_CARDS_MAX = AI_LIMITS.CARDS_MAX;
 
 /** The 👎 👍 pair of an answer (the `rate` capability), on its last bubble's time line. */
 export interface ChatAnswerRating {
@@ -72,16 +89,15 @@ export interface ChatMessageViewProps {
   ticks?: ChatTicks;
   /** Messages with buttons: the index of the visitor's latest press; answered buttons hide. */
   picked?: number;
-  /** Messages with buttons: answered, but brought back by the pencil of its press (they show). */
+  /**
+   * Messages with buttons: answered, but brought back by the pencil of its press (they show,
+   * until one is pressed: the store's `reopened`).
+   */
   reopened?: boolean;
-  /** Messages with buttons: one was pressed (the window closes buttons it brought back). */
-  onPicked?: () => void;
   /** A press's bubble: its pencil brings the buttons back. */
   onEdit?: () => void;
   /** A summary answer edited in place was saved or cancelled (its field went: the window takes the focus). */
   onEditEnd?: () => void;
-  /** Phone layout (touch): replies at the full touch-target height. */
-  compact: boolean;
   cards: Readonly<Record<string, ChatCardRenderer>> | undefined;
   /** The host's step components, by the step's format or field name. */
   steps: Readonly<Record<string, ChatStepRenderer>> | undefined;
@@ -92,12 +108,29 @@ export interface ChatMessageViewProps {
   rating?: ChatAnswerRating;
   /** The bot is answering: buttons and the pencil wait. */
   locked?: boolean;
+  /**
+   * A stored conversation read by someone else (the console's {@link ChatTranscript}): a card list
+   * or group whose kind the reading app has no renderer for degrades to its items' labels inside
+   * the bubble. The live widget leaves it off: a missing renderer there is a setup bug and throws.
+   */
+  transcript?: boolean;
 }
 
-/** A message's buttons: on the visitor's side, under the bot's bubble. */
+/** A card item's label in a transcript with no renderer: its first string of `name`, `title`, `id`. */
+function cardLabel(item: Readonly<Record<string, unknown>>): string[] {
+  const label = [item.name, item.title, item.id].find(
+    (value): value is string => typeof value === 'string' && value !== ''
+  );
+  return label === undefined ? [] : [label];
+}
+
+/**
+ * A message's buttons: on the visitor's side, under the bot's bubble, over the panel's full width
+ * (a bubble keeps its 85%; the pills are short and wrap in the order set in Script).
+ */
 const repliesRowStyle = {
   alignSelf: 'flex-end',
-  maxWidth: '85%',
+  maxWidth: '100%',
 } as const;
 
 /** Gap above the first message of a sender group (the visitor's live replies too), and between grouped messages. */
@@ -106,10 +139,11 @@ const GROUPED_GAP = 'calc(var(--gap-sm) / 4)';
 
 /**
  * The live replies (a step's, the summary's, the buttons on offer): the visitor's turn, so one
- * sender-group gap below the bot, as a typed answer.
+ * sender-group gap below the bot, as a typed answer; the whole line, so the actions stay in place.
  */
 const liveRowStyle = {
   ...repliesRowStyle,
+  width: '100%',
   marginBlockStart: GROUP_GAP,
 } as const;
 
@@ -212,7 +246,6 @@ const cardItemStyle = {
   background: 'var(--card)',
 } as const;
 
-const linkStyle = { color: 'inherit', textDecoration: 'underline' } as const;
 
 const articleBase = {
   display: 'flex',
@@ -366,40 +399,6 @@ function LinkedText({ text }: { text: string }) {
   );
 }
 
-/** One link of a message's content (a capability's answer). */
-type ChatLink = NonNullable<NonNullable<ChatMessage['content']>['links']>[number];
-
-/** A link a capability answered with: http(s) and mailto only (anything else is its title alone). */
-const SAFE_LINK = /^(https?:\/\/|mailto:)/i;
-
-/**
- * A message's links, after its text in the same bubble, one per line, as the same anchors as
- * {@link LinkedText}, titled. `afterText`: a text precedes them (a line break before the first).
- */
-function ChatLinks({ links, afterText }: { links: readonly ChatLink[]; afterText: boolean }) {
-  return (
-    <>
-      {links.map((link, index) => (
-        <span key={index}>
-          {index > 0 || afterText ? '\n' : null}
-          {SAFE_LINK.test(link.url) ? (
-            <a
-              href={link.url}
-              target={link.url.toLowerCase().startsWith('mailto:') ? undefined : '_blank'}
-              rel="noopener noreferrer"
-              style={linkStyle}
-            >
-              {link.title}
-            </a>
-          ) : (
-            link.title
-          )}
-        </span>
-      ))}
-    </>
-  );
-}
-
 /** Ticks of a visitor bubble, with their spoken name. */
 function Ticks({ ticks }: { ticks: ChatTicks }) {
   const { t } = useChatShell().useTranslation('ai');
@@ -419,7 +418,7 @@ interface BubbleProps {
   /** Shown text (already translated). */
   text: string;
   /** The message's links, in its last text bubble after the text. */
-  links?: readonly ChatLink[];
+  links?: NonNullable<ChatMessage['content']>['links'];
   time: string;
   ticks?: ChatTicks;
   /** A visitor's pick: its pencil, on the bubble's last line where an answer has its rating. */
@@ -603,12 +602,11 @@ export function ChatMessageView({
   language,
   picked,
   reopened = false,
-  onPicked,
   onEdit,
   onEditEnd,
-  compact,
   rating,
   locked = false,
+  transcript = false,
 }: ChatMessageViewProps) {
   const choose = useChatbot('choose');
   const cancel = useChatbot('cancel');
@@ -616,6 +614,8 @@ export function ChatMessageView({
   const { t } = useChatShell().useTranslation('ai');
   /** A multi-select step's options picked so far (a new step is a new message: it starts empty). */
   const [toggled, setToggled] = useState<readonly unknown[]>([]);
+  /** A files step's files picked so far (camera or attach; sent with [Valider]). */
+  const [files, setFiles] = useState<readonly File[]>([]);
   /** The summary answer edited in place (its field), or null. */
   const [editing, setEditing] = useState<string | null>(null);
   const isUser = message.actor === 'user';
@@ -649,32 +649,37 @@ export function ChatMessageView({
   const texts = error
     ? [message.text ?? t(`chatbot.error.${error}`)]
     : [
-        ...(invalid === undefined
-          ? []
-          : [(CHAT_ANSWER_REASONS as readonly string[]).includes(invalid) ? t(`chatbot.invalid.${invalid}`) : invalid]),
-        ...textsOf(message),
+        ...(invalid === undefined ? [] : [invalidText(invalid, t)]),
+        ...(live?.form ? [] : textsOf(message)),
         ...(live?.summary ? [t('chatbot.step.summary')] : []),
         ...(message.task && textsOf(message).length === 0 ? [t('chatbot.task')] : []),
         ...(message.followUp ? [t('chatbot.followUp')] : []),
       ];
   // One message, one bubble: its texts one per line, its links after them (links alone: one bubble).
   const links = message.content?.links ?? [];
-  const bubbles = texts.length > 0 ? [texts.join('\n')] : links.length > 0 ? [''] : [];
   const cardList = message.content?.cards;
   const Renderer = cardList ? cards?.[cardList.kind] : undefined;
-  if (cardList && !Renderer) {
-    throw new Error(
-      `[ChatBot] no card renderer for kind "${cardList.kind}": give it in the host's "cards"`
-    );
-  }
   // The group of a `search` answer (a brand) is a card of kind `group`, shown before the items.
   const group = message.content?.group ?? null;
   const GroupRenderer = group ? cards?.group : undefined;
-  if (group && !GroupRenderer) {
-    throw new Error(
-      `[ChatBot] no card renderer for kind "group": give it in the host's "cards"`
-    );
+  // A transcript read by an app without that kind's renderer shows the labels as plain lines of the
+  // bubble; the live widget fails loud.
+  const plainLines: string[] = [];
+  if (cardList && !Renderer) {
+    if (!transcript) {
+      throw new Error(
+        `[ChatBot] no card renderer for kind "${cardList.kind}": give it in the host's "cards"`
+      );
+    }
+    plainLines.push(...cardList.items.slice(0, CHAT_CARDS_MAX).flatMap((item) => cardLabel(item)));
   }
+  if (group && !GroupRenderer && !transcript) {
+    throw new Error(`[ChatBot] no card renderer for kind "group": give it in the host's "cards"`);
+  }
+  // The group's card is drawn with the items' (a transcript with only one of the two shows its label).
+  if (group && (!GroupRenderer || !Renderer)) plainLines.unshift(group.label);
+  const bubbleText = [...texts, ...plainLines].join('\n');
+  const bubbles = bubbleText !== '' ? [bubbleText] : links.length > 0 ? [''] : [];
 
   const actions = message.actions ?? [];
   // Hidden once answered (the press is the visitor's bubble), unless its pencil brought them back.
@@ -688,13 +693,12 @@ export function ChatMessageView({
             picked: index === picked,
           }))}
           title={texts[0] ?? speaker}
+          focusPicked={reopened}
           disabled={locked}
-          compact={compact}
           onPick={(id) => {
             const index = Number(id);
             const action = actions[index];
             if (!action) return;
-            onPicked?.();
             choose({ kind: 'action', action, from: { messageId: message.id, index } }).catch(
               reportChatbotError
             );
@@ -707,10 +711,16 @@ export function ChatMessageView({
   const press = (choice: ChatPress) => {
     choose(choice).catch(reportChatbotError);
   };
-  // The live replies, in one toolbar: the step's choices (unless the host draws the step), [Passer]
-  // on an optional step, [Envoyer] under the summary, the buttons on offer, [Annuler].
+  // The live replies, in one toolbar: the step's choices (unless the host draws the step), then the
+  // actions' row: [Valider] (several answers), or [Passer] while an optional step has none,
+  // [Envoyer] under the summary, [Réessayer] after a server failure, [Annuler].
   const StepRenderer = step ? steps?.[step.format ?? step.field] : undefined;
   const replies: { reply: ChatReply; run: () => void }[] = [];
+  const stepActions: typeof replies = [];
+  const act = (id: string, label: string, run: () => void, look?: ChatReply['look'], disabled = false) =>
+    stepActions.push({ reply: { id, label, look, disabled }, run });
+  /** What a step of several answers holds so far; null for any other step. */
+  const held = !step || StepRenderer ? null : step.kind === 'multi' ? toggled : step.kind === 'files' ? files : null;
   const add = (id: string, label: string, run: () => void, on?: boolean) =>
     replies.push({ reply: { id, label, ...(on ? { picked: on } : {}) }, run });
   if (step && !StepRenderer) {
@@ -719,9 +729,9 @@ export function ChatMessageView({
       add('no', t('chatbot.step.no'), () => press({ kind: 'option', value: false }));
     }
     if (step.kind === 'enum') {
-      step.options?.forEach((option, index) =>
-        add(`option:${index}`, option.title, () => press({ kind: 'option', value: option.value }))
-      );
+      step.options?.forEach((option, index) => {
+        add(`option:${index}`, option.title, () => press({ kind: 'option', value: option.value }));
+      });
     }
     if (step.kind === 'multi') {
       step.options?.forEach((option, index) => {
@@ -738,12 +748,20 @@ export function ChatMessageView({
           on
         );
       });
-      add('confirm', t('chatbot.step.confirm'), () => press({ kind: 'option', value: toggled }));
+    }
+    if (step.kind === 'files') {
+      // each picked file is a picked reply (a press takes it back); the store checks them on [Valider]
+      files.forEach((file, index) =>
+        add(`file:${index}`, file.name, () => setFiles(files.filter((f) => f !== file)), true)
+      );
     }
   }
-  if (step && !step.required) add('skip', t('chatbot.step.skip'), () => press({ kind: 'skip' }));
-  if (live?.summary) add('submit', t('chatbot.step.submit'), () => press({ kind: 'submit' }));
-  if (live?.cancel) add('cancel', t('chatbot.step.cancel'), cancel);
+  if (step && !step.required && !held?.length) act('skip', t('chatbot.step.skip'), () => press({ kind: 'skip' }));
+  else if (held)
+    act('confirm', t('chatbot.step.confirm'), () => press({ kind: 'option', value: held }), 'primary', held.length === 0);
+  if (live?.summary) act('submit', t('chatbot.step.submit'), () => press({ kind: 'submit' }), 'primary');
+  if (live?.retry) act('retry', t('chatbot.unavailable.retry'), () => press({ kind: 'retry' }));
+  if (live?.cancel && !live.form) act('cancel', t('chatbot.step.cancel'), cancel, 'quiet');
 
   /** A text or number answer is edited in place; a choice (or a host's own step) reopens its step. */
   const inPlace = (line: ChatSummaryLine) =>
@@ -821,12 +839,23 @@ export function ChatMessageView({
             <div style={cardRowStyle}>
               {group && GroupRenderer ? (
                 <div style={cardItemStyle}>
-                  <GroupRenderer item={group.card} />
+                  <GroupRenderer item={group.card} actions={[]} disabled={locked} />
                 </div>
               ) : null}
               {cardList.items.slice(0, CHAT_CARDS_MAX).map((item, itemIndex) => (
                 <div key={itemIndex} style={cardItemStyle}>
-                  <Renderer item={item} />
+                  <Renderer
+                    item={item}
+                    actions={
+                      transcript
+                        ? []
+                        : cardActionsOf(cardList.actions ?? [], item).map((action) => ({
+                            title: action.title ?? action.name,
+                            press: () => press({ kind: 'action', action }),
+                          }))
+                    }
+                    disabled={locked}
+                  />
                 </div>
               ))}
             </div>
@@ -840,6 +869,19 @@ export function ChatMessageView({
         </article>
       ) : null}
       {lines}
+      {live?.form ? (
+        <div style={liveRowStyle}>
+          <ChatForm
+            title={message.text ?? speaker}
+            form={live.form}
+            steps={steps}
+            locked={locked}
+            onFill={(field, value) => press({ kind: 'fill', field, value })}
+            onSubmit={() => press({ kind: 'submit' })}
+            onCancel={cancel}
+          />
+        </div>
+      ) : null}
       {step && StepRenderer ? (
         <div style={liveRowStyle}>
           <StepRenderer
@@ -849,14 +891,19 @@ export function ChatMessageView({
           />
         </div>
       ) : null}
-      {replies.length > 0 ? (
+      {replies.length > 0 || stepActions.length > 0 ? (
         <div style={liveRowStyle}>
           <ChatChoices
             replies={replies.map((r) => r.reply)}
+            actions={stepActions.map((a) => a.reply)}
+            leading={
+              step?.kind === 'files' && !StepRenderer ? (
+                <FilePicker step={step} picked={files} locked={locked} onPick={(added) => setFiles([...files, ...added])} />
+              ) : undefined
+            }
             title={message.text ?? texts[0] ?? speaker}
             disabled={locked}
-            compact={compact}
-            onPick={(id) => replies.find((r) => r.reply.id === id)?.run()}
+            onPick={(id) => [...replies, ...stepActions].find((r) => r.reply.id === id)?.run()}
           />
         </div>
       ) : null}

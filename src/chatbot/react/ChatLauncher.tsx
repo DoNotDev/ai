@@ -5,10 +5,11 @@
  * @fileoverview ChatLauncher
  * @description The chat's launcher: the round avatar button (with its chat cue, busy dots and
  * unread count) and the teaser bubble above it, in the shell's bottom-end dock. Presentational
- * and light (no store calls, no panel): the framework's mount (`ChatBotMount`) renders it in the
- * server HTML before the bot's code loads. It renders the same on the server and in the hydration pass.
+ * and light (no store calls, no panel): the framework's mount (`ChatBotMount`) renders it once the
+ * bot's code is loaded, never before: a button on screen works (owner 2026-12-16). It fades in,
+ * fixed over the page, so its arrival moves nothing.
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.3.12
  * @author AMBROISE PARK Consulting
  */
@@ -18,6 +19,7 @@ import { Bot, MessageCircleMore } from 'lucide-react';
 
 import { Button, VisuallyHidden } from '@donotdev/components';
 
+import { chatScaleStyle } from './chatScale';
 import { useChatShell } from './shell';
 import type { ChatAvatar } from './types';
 
@@ -64,6 +66,7 @@ const dockStyle = {
  * square bottom-end corner and nib point at the launcher under it.
  */
 const teaserStyle = {
+  ...chatScaleStyle,
   position: 'relative',
   display: 'flex',
   alignItems: 'flex-start',
@@ -103,8 +106,8 @@ const teaserTextStyle = {
 
 /** The teaser's close: as small as the chat header's icon buttons. */
 const teaserCloseStyle = {
-  width: 'calc(0.75 * var(--touch-target))',
-  height: 'calc(0.75 * var(--touch-target))',
+  width: 'var(--chat-control)',
+  height: 'var(--chat-control)',
   minHeight: 0,
   padding: 0,
   flex: '0 0 auto',
@@ -131,7 +134,7 @@ const unreadStyle = {
   borderRadius: 'var(--radius-full)',
   background: 'var(--destructive)',
   color: 'var(--destructive-foreground)',
-  fontSize: 'var(--font-size-xs)',
+  fontSize: 'var(--chat-meta)',
   fontWeight: 'var(--font-weight-semibold)',
   lineHeight: 'var(--icon-md)',
   textAlign: 'center',
@@ -180,14 +183,15 @@ const BUSY_DOTS = [
  * Round, lifted off the page (`--chat-launcher-shadow`, the page's text runs behind it); a mouse
  * pointing at it raises it (`--chat-launcher-shadow-hover`, 2px up): the hover feedback of a
  * floating button. Own tokens: a theme with near-invisible soft card shadows still shows the
- * launcher above the page (owner 2026-12-01, C20). Reduced motion: the global rule drops the
- * transition, the lift then snaps.
+ * launcher above the page (owner 2026-12-01, C20). It fades in (the shared `fade-in` keyframes). Reduced
+ * motion: the global rule drops both, the lift then snaps.
  */
 const launcherWrapStyle = {
   position: 'relative',
   display: 'inline-flex',
   borderRadius: 'var(--radius-full)',
   boxShadow: 'var(--chat-launcher-shadow)',
+  animation: 'fade-in var(--dur-normal) var(--ease-in-out)',
   transition:
     'box-shadow var(--dur-fast) var(--ease-in-out), transform var(--dur-fast) var(--ease-in-out)',
 } as const;
@@ -210,10 +214,16 @@ const defaultLauncherAvatarStyle = {
   width: 'var(--size-avatar-lg, 3.5rem)',
   height: 'var(--size-avatar-lg, 3.5rem)',
 } as const;
+/**
+ * Header avatar: the header's icon buttons' size (`--chat-control`, the bot's own scale), so the
+ * header keeps one height in every frame. Never an app or removed token: an unresolved width left
+ * the box `auto` and the 60% bot icon fell back to an SVG's default 300×150, a huge pill that
+ * pushed the header's buttons out of the panel.
+ */
 const defaultHeaderAvatarStyle = {
   ...defaultAvatarStyle,
-  width: 'var(--icon-lg)',
-  height: 'var(--icon-lg)',
+  width: 'var(--chat-control)',
+  height: 'var(--chat-control)',
 } as const;
 
 /** The framework's avatar: the bot icon on the theme's primary color (decorative). */
@@ -249,15 +259,12 @@ export interface ChatLauncherProps {
   teaser: ChatLauncherTeaser | null;
   /** Id of the panel the button controls. */
   panelId: string;
-  /** The pointer or focus reached the launcher or the teaser: warm what the first open needs. */
-  onIntent: () => void;
   /** The button was pressed. */
   onPress: () => void;
 }
 
 /**
- * The launcher and its teaser in the shell's dock. Same output on the server and in the
- * hydration pass: every prop is state that is at rest before the bot runs.
+ * The launcher and its teaser in the shell's dock.
  *
  * @param props - Launcher props
  */
@@ -270,7 +277,6 @@ export function ChatLauncher({
   open,
   teaser,
   panelId,
-  onIntent,
   onPress,
 }: ChatLauncherProps) {
   const { Dock, useTranslation } = useChatShell();
@@ -288,8 +294,6 @@ export function ChatLauncher({
             wrap
             style={teaserTextStyle}
             aria-controls={panelId}
-            onPointerEnter={onIntent}
-            onFocus={onIntent}
             onClick={teaser.onOpen}
           >
             {teaser.text}
@@ -324,9 +328,6 @@ export function ChatLauncher({
               : label
           }
           style={launcherStyle}
-          onPointerEnter={onIntent}
-          onPointerDown={onIntent}
-          onFocus={onIntent}
           onClick={onPress}
         >
           {avatar({ speaking, open, placement: 'launcher', t })}

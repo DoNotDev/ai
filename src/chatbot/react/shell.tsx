@@ -20,6 +20,7 @@ import type { ComponentType, CSSProperties, ReactNode } from 'react';
 
 import { Floating } from '@donotdev/components';
 import { useOverlay, useOverlayStore, useTranslation } from '@donotdev/core';
+import type { Action } from '@donotdev/core';
 
 /** The i18n instance parts the bot uses (i18next's). */
 export interface ChatShellI18n {
@@ -61,6 +62,10 @@ export interface ChatShell {
   useOpen(): boolean;
   /** Opens or closes the chat panel. */
   setOpen(open: boolean): void;
+  /** Hook: the action the page (or the teaser) opened the chat on, until the bot took it. */
+  useStart(): Action | null;
+  /** Opens the panel on an action, pressed once the bot is ready; null: taken, or given up. */
+  setStart(action: Action | null): void;
   /**
    * Tells the host whether the panel is docked beside the page (desktop) or over it (phone):
    * a donotdev app keeps a docked chat open on navigation (owner 2026-12-01).
@@ -72,8 +77,8 @@ export interface ChatShell {
   useTranslation(namespace?: string | string[]): ChatShellTranslation;
 }
 
-// In place, not portalled: the launcher is in the server HTML (`ChatBotMount` renders it at the
-// root of the page, outside any scrolling or `contain: layout` ancestor).
+// In place, not portalled: `ChatBotMount` renders the launcher at the root of the page, outside any
+// scrolling or `contain: layout` ancestor.
 function FloatingDock({ style, children }: ChatShellDockProps) {
   return (
     <Floating placement="bottom-end" inPlace style={style}>
@@ -84,7 +89,7 @@ function FloatingDock({ style, children }: ChatShellDockProps) {
 
 /**
  * The shell inside a donotdev app: open state in the overlay store (`isChatOpen`, `openChat`,
- * `closeChat`: another overlay, navigation (unless docked, `setChatDocked`) and every chat
+ * `startChat`, `closeChat`: another overlay, navigation (unless docked, `setChatDocked`) and every chat
  * action close it), a bottom-end
  * `Floating` dock, the app's `useTranslation`.
  */
@@ -94,6 +99,12 @@ export const donotdevChatShell: ChatShell = {
     const overlay = useOverlayStore.getState();
     if (open) overlay.openChat();
     else overlay.closeChat();
+  },
+  useStart: () => useOverlay('chatStart'),
+  setStart: (action) => {
+    const overlay = useOverlayStore.getState();
+    if (action) overlay.startChat(action);
+    else overlay.clearChatStart();
   },
   setDocked: (docked) => useOverlayStore.getState().setChatDocked(docked),
   Dock: FloatingDock,

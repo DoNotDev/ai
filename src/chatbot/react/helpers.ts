@@ -13,7 +13,7 @@
  * @author AMBROISE PARK Consulting
  */
 
-import { BREAKPOINT_THRESHOLDS, handleError } from '@donotdev/core';
+import { BREAKPOINT_THRESHOLDS, CHAT_ANSWER_REASONS, handleError } from '@donotdev/core';
 import type { ChatMessage } from '@donotdev/core';
 
 /**
@@ -25,6 +25,9 @@ export const COMPACT_QUERY = `(max-width: ${BREAKPOINT_THRESHOLDS.tablet - 1}px)
 
 /** Media query of touch screens: Enter adds a line (the send button sends). */
 export const TOUCH_QUERY = '(pointer: coarse)';
+
+/** The panel's default title, an i18n key: the bot's name when the host's `widget.title` is absent. */
+export const CHAT_DEFAULT_TITLE = 'ai:chatbot.defaults.title';
 
 /**
  * The texts a message shows, in order: its own text (the server's, or the visitor's), then its
@@ -76,6 +79,18 @@ export function isShownMessage(message: ChatMessage): boolean {
     message.content?.cards !== undefined ||
     message.content?.links !== undefined
   );
+}
+
+/**
+ * Why an answer is refused, as the visitor reads it: the store's own reason translated, or the
+ * server's text.
+ *
+ * @param invalid - The step's `invalid`
+ * @param t - The `ai` namespace's translation
+ * @returns The text
+ */
+export function invalidText(invalid: string, t: (key: string) => string): string {
+  return (CHAT_ANSWER_REASONS as readonly string[]).includes(invalid) ? t(`chatbot.invalid.${invalid}`) : invalid;
 }
 
 /** Logs a failure of the bot's own code (a store action that threw: a bug, never a server answer). */
@@ -174,18 +189,18 @@ export function getChoicePicks(messages: readonly ChatMessage[]): ReadonlyMap<st
 }
 
 /**
- * Typing pace of the chat (owner decision 2026-12-02, C3): a bot message never appears
- * instantly; the typing dots show first, for a time that grows with its text (Gnewuch et al.,
- * ECIS 2018: dynamic delays raise satisfaction over instant answers), `baseMs + perCharMs` per
- * character, kept between `minMs` and `maxMs`. The store holds the message back that long (its
+ * Typing pace of the chat (owner decision 2026-12-02, C3; halved to 0.5-1.5 s, owner
+ * 2026-12-15): a bot message never appears instantly; the typing dots show first, for a time that
+ * grows with its text (Gnewuch et al., ECIS 2018: dynamic delays raise satisfaction over instant
+ * answers), `baseMs + perCharMs` per character, kept between `minMs` and `maxMs`. The store holds the message back that long (its
  * `view`: `useChatbot`'s `messages` and `loading`); the server and its other channels (MCP) stay
  * instant.
  */
 export const CHAT_PACE = {
-  minMs: 1000,
-  maxMs: 3000,
-  baseMs: 600,
-  perCharMs: 15,
+  minMs: 500,
+  maxMs: 1500,
+  baseMs: 300,
+  perCharMs: 7.5,
 } as const;
 
 /**

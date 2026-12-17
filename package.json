@@ -1,6 +1,6 @@
 {
   "name": "@donotdev/ai",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "private": false,
   "type": "module",
   "license": "MIT",
@@ -49,9 +49,9 @@
   },
   "dependencies": {},
   "peerDependencies": {
-    "@donotdev/auth": "^0.4.2",
-    "@donotdev/components": "^0.4.2",
-    "@donotdev/core": "^0.4.2",
+    "@donotdev/auth": "^0.5.0",
+    "@donotdev/components": "^0.5.0",
+    "@donotdev/core": "^0.5.0",
     "lucide-react": "^0.575.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

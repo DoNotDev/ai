@@ -21,6 +21,7 @@ import type { KeyboardEvent, ReactNode, Ref } from 'react';
 
 import { Stack, Text, Textarea } from '@donotdev/components';
 
+import { fieldLineStyle } from './panelFrame';
 import { useChatShell } from './shell';
 
 /** Share of `maxLength` from which the counter shows (before that it is noise). */
@@ -35,13 +36,13 @@ export const MAX_HEIGHT =
  * text, never dragged by hand, no scrollbar before five lines.
  */
 const pillTextareaStyle = {
+  ...fieldLineStyle,
   resize: 'none',
   maxHeight: MAX_HEIGHT,
   overflowY: 'hidden',
   flex: '1 1 auto',
   minWidth: 0,
   paddingInline: 'var(--gap-sm)',
-  lineHeight: 'var(--line-height)',
 } as const;
 
 /**
@@ -53,9 +54,9 @@ const pillStyle = {
   alignItems: 'flex-end',
   flex: '1 1 auto',
   minWidth: 0,
-  minHeight: 'var(--touch-target)',
+  minHeight: 'var(--chat-control)',
   paddingInline: 'var(--gap-sm)',
-  borderRadius: 'calc(var(--touch-target) / 2)',
+  borderRadius: 'calc(var(--chat-control) / 2)',
   background: 'var(--card)',
   color: 'var(--card-foreground)',
 } as const;
@@ -67,12 +68,15 @@ const pillFocusedStyle = {
 
 /**
  * Fits the textarea's height to its content (`maxHeight` caps it; past that it scrolls, and
- * only then shows a scrollbar).
+ * only then shows a scrollbar). Text that fits the height CSS gives it (one line, or `rows`) keeps
+ * that height, to the fraction of a pixel (`FIELD_HEIGHT` for the typing bar: the placeholder
+ * panel's); a measured height is a whole pixel (one pixel of slop for that rounding), so only
+ * taller text takes one.
  */
 export function fitHeight(field: HTMLTextAreaElement) {
   field.style.height = 'auto';
-  const height = field.scrollHeight + field.offsetHeight - field.clientHeight;
-  field.style.height = `${height}px`;
+  if (field.scrollHeight > field.clientHeight + 1)
+    field.style.height = `${field.scrollHeight + field.offsetHeight - field.clientHeight}px`;
   field.style.overflowY =
     field.scrollHeight > field.clientHeight + 1 ? 'auto' : 'hidden';
 }

@@ -5,6 +5,7 @@ import type {
   CapabilityCall,
   CapabilityCard,
   CapabilityResult,
+  ChatPastConversation,
   ChatRating,
   ChatTurn,
   ListRequest,
@@ -12,14 +13,15 @@ import type {
   RouteRequest,
   RouteResult,
 } from '@donotdev/core';
-import { DoNotDevError } from '@donotdev/core';
+import { DoNotDevError, FEATURE_STATUS } from '@donotdev/core';
 
 import { getPaceDelay } from '../../react/helpers';
+import { chatbotRuntimeOf } from '../createStore';
 import { useChatbotStore } from '../store';
 import type { ChatbotState, ChatbotTransport } from '../types';
 
 /** The store's storage key. */
-const KEY = 'dndev-ai-chatbot-v2';
+const KEY = 'dndev-ai-chatbot-v3';
 
 /** A server refusal as the callable provider throws it; without a code, no server answered. */
 const refused = (serverCode?: string) =>
@@ -137,12 +139,13 @@ async function setup(o?: {
     },
     route: async (r) => {
       routes.push(r);
-      return o?.route ? o.route(r) : { outcome: 'clarify', text: 'Sorry?', actions: [], typing: true };
+      return o?.route ? o.route(r) : { outcome: 'offtopic', text: 'Sorry?', actions: [], typing: true };
     },
     call: async (name, body, key) => {
       calls.push({ name, body, key });
       return o?.call ? o.call(name, body, key) : complete();
     },
+    upload: async () => undefined,
   };
   let n = 0;
   const openCartHandler = vi.fn();
@@ -252,6 +255,93 @@ describe('open', () => {
     await t.s().open();
     expect(t.s()).toMatchObject({ status: 'ready', contextId: 'ctx-1' });
     expect(t.s().list).not.toBeNull();
+  });
+});
+
+describe('the first list is read in the background, before the window opens (owner 2026-12-16)', () => {
+  const welcomeOnly = (r: ListRequest) => listOf(r.contextId ?? 'ctx-1');
+
+  it("a guest's, once the session says nobody is signed in: read once, the launcher usable and nothing unread meanwhile", async () => {
+    const list = deferred<ListResult>();
+    const { store, lists, s } = await setup({ list: () => list.promise });
+    const reading = s().setUser(null);
+    // the effect run twice (React's strict mode): one read
+    void s().setUser(null);
+    expect(lists).toHaveLength(1);
+    expect(s()).toMatchObject({ busy: true, reloading: false, opened: false });
+    list.resolve(listOf('ctx-1'));
+    await reading;
+    await settled();
+    expect(s().messages).toHaveLength(1);
+    expect(chatbotRuntimeOf(store).select(s(), 'unread')).toBe(0);
+  });
+
+  it('the first opening shows it at once, nothing read again; a reopening reads it again', async () => {
+    const { lists, s } = await setup({ list: async (r) => welcomeOnly(r) });
+    await s().setUser(null);
+    await settled();
+    const { view } = s();
+    const opening = s().open();
+    expect(s().busy).toBe(false);
+    await opening;
+    expect(lists).toHaveLength(1);
+    expect(s().view).toBe(view);
+    s().close();
+    await s().open();
+    expect(lists).toHaveLength(2);
+  });
+
+  it('it failed: the opening reads it again', async () => {
+    let down = true;
+    const { lists, s } = await setup({
+      list: async (r) => {
+        if (down) throw new DoNotDevError('crashed', 'unknown');
+        return welcomeOnly(r);
+      },
+    });
+    await s().setUser(null);
+    expect(s().status).toBe(FEATURE_STATUS.ERROR);
+    down = false;
+    await s().open();
+    expect(lists).toHaveLength(2);
+    expect(s().status).toBe(FEATURE_STATUS.READY);
+  });
+
+  it('the hint takes the place of the welcome read before it, or of the one still on its way', async () => {
+    const early = await setup({ list: async (r) => welcomeOnly(r) });
+    await early.s().setUser(null);
+    await early.s().open({ text: 'Need help?' });
+    expect(early.s().messages.map((m) => m.text)).toEqual(['Need help?']);
+    expect(early.lists).toHaveLength(1);
+
+    useChatbotStore.setState(useChatbotStore.getInitialState(), true);
+    const list = deferred<ListResult>();
+    const { lists, s } = await setup({ list: () => list.promise });
+    const reading = s().setUser(null);
+    await s().open({ text: 'Need help?' });
+    list.resolve(listOf('ctx-1'));
+    await reading;
+    expect(s().messages.map((m) => m.text)).toEqual(['Need help?']);
+    expect(lists).toHaveLength(1);
+  });
+
+  it('another tab emptied the conversation (« New »): the first opening reads the welcome again', async () => {
+    const { store, lists, s } = await setup({ list: async (r) => welcomeOnly(r) });
+    await s().setUser(null);
+    store.setState({ messages: [] });
+    await s().open();
+    expect(lists).toHaveLength(2);
+    expect(s().messages).toHaveLength(1);
+  });
+
+  it("another tab signed the visitor out (the stored id already changed): their list is not the next visitor's", async () => {
+    const { store, lists, s } = await setup({ list: async (r) => welcomeOnly(r) });
+    await s().setUser('u1');
+    store.setState({ userId: null, messages: [] });
+    await s().setUser(null);
+    expect(lists).toHaveLength(2);
+    expect(lists[1]).not.toHaveProperty('resume');
+    expect(s().messages).toHaveLength(1);
   });
 });
 
@@ -494,7 +584,7 @@ describe('flow', () => {
     t.s().cancel();
     await t.s().restart();
     await t.s().rate(t.s().messages[0]!.id, 'up');
-    expect(await t.s().ratePast('old', 1, 'up')).toBe(false);
+    await t.s().ratePast(1, 'up');
     expect(t.s().flow).toBe(before.flow);
     expect(t.s().messages).toHaveLength(before.messages);
     expect(t.s().contextId).toBe(before.contextId);
@@ -548,7 +638,7 @@ describe('flow', () => {
     };
     const t = await setup({
       list: async (r) => listOf(r.contextId ?? 'ctx-1', { capabilities: [report, contact] }),
-      route: async () => ({ outcome: 'clarify', text: 'Sorry?', actions: [], typing: true }),
+      route: async () => ({ outcome: 'offtopic', text: 'Sorry?', actions: [], typing: true }),
     });
     await t.s().open();
     await t.s().send('x'.repeat(500));
@@ -724,6 +814,106 @@ describe('built-ins as the store sees them', () => {
     expect(t.s().flow).toBeNull();
   });
 
+  describe('asked as one form (problem with the caller\'s choices in its card)', () => {
+    const claim: CapabilityCard = {
+      ...problemCard,
+      form: true,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          purchase: { type: 'string', oneOf: [{ const: 'o1', title: 'KB-1' }, { const: 'o2', title: 'KB-2' }] },
+          reason: { type: 'string', enum: ['missing', 'delivery', 'other'] },
+          items: {
+            type: 'array',
+            'x-when': { reason: ['missing'] },
+            items: { anyOf: [{ const: 'a', title: 'A', 'x-when': { purchase: ['o1'] } }, { const: 'a2', title: 'A2', 'x-when': { purchase: ['o1'] } }, { const: 'b', title: 'B', 'x-when': { purchase: ['o2'] } }] },
+          },
+          text: { type: 'string', maxLength: 4000, 'x-required-when': { reason: ['other'] } },
+        },
+        required: ['purchase', 'reason', 'items'],
+      },
+    };
+    const claimSetup = (call: () => Promise<CapabilityResult> = async () => complete({ received: true })) =>
+      setup({
+        list: (r) => Promise.resolve(listOf(r.contextId ?? 'ctx-1', { capabilities: [claim, search, contact] })),
+        route: async () => ({ outcome: 'capability', name: 'problem', confidence: 0.9 }),
+        call,
+      });
+    type Setup = Awaited<ReturnType<typeof claimSetup>>;
+    const fill = (t: Setup, field: string, value: unknown) => t.s().choose({ kind: 'fill', field, value });
+    const refusedFields = (t: Setup) =>
+      Object.fromEntries((t.s().flow?.steps ?? []).filter((s) => s.invalid !== undefined).map((s) => [s.field, s.invalid]));
+
+    it('typed: the message is in the form; nothing is a step, one [Envoyer] sends what fits', async () => {
+      const t = await claimSetup();
+      await t.s().open();
+      await t.s().send('a bottle is missing');
+      expect(t.s().flow).toMatchObject({ at: 'form', arguments: { text: 'a bottle is missing' } });
+      await fill(t, 'purchase', 'o1');
+      await fill(t, 'reason', 'missing');
+      await fill(t, 'items', ['a']);
+      // another order: the item is not one of its own; its only item is the answer
+      await fill(t, 'purchase', 'o2');
+      await t.s().choose({ kind: 'submit' });
+      expect(t.calls.map((c) => c.body.arguments)).toEqual([{ purchase: 'o2', reason: 'missing', items: ['b'], text: 'a bottle is missing' }]);
+      expect(t.s().flow).toBeNull();
+    });
+
+    it("an order's button: its order is filled; a late parcel is one pick, then [Envoyer]", async () => {
+      const t = await claimSetup();
+      await t.s().open();
+      await t.s().choose({ kind: 'action', action: { name: 'problem', arguments: { purchase: 'o2' } } });
+      expect(t.s().flow?.at).toBe('form');
+      await fill(t, 'reason', 'delivery');
+      await t.s().choose({ kind: 'submit' });
+      expect(t.calls.map((c) => c.body.arguments)).toEqual([{ purchase: 'o2', reason: 'delivery' }]);
+    });
+
+    it('[Envoyer] too early: each missing answer says so, nothing sent; answering clears it', async () => {
+      const t = await claimSetup();
+      await t.s().open();
+      await t.s().choose({ kind: 'action', action: { name: 'problem' } });
+      await t.s().choose({ kind: 'submit' });
+      expect(refusedFields(t)).toEqual({ purchase: 'required', reason: 'required' });
+      await fill(t, 'purchase', 'o1');
+      await fill(t, 'reason', 'other');
+      expect(refusedFields(t)).toEqual({});
+      await t.s().choose({ kind: 'submit' });
+      expect(refusedFields(t)).toEqual({ text: 'required' });
+      expect(t.calls).toHaveLength(0);
+    });
+
+    it("the server's refusal shows on its question, the answers kept; the next [Envoyer] has a new key once one changed", async () => {
+      let refuse = true;
+      const t = await claimSetup(async () =>
+        refuse
+          ? { resultType: 'complete', isError: true, issues: [{ path: 'purchase', message: 'Not yours' }] }
+          : complete({ received: true })
+      );
+      await t.s().open();
+      await t.s().choose({ kind: 'action', action: { name: 'problem', arguments: { purchase: 'o1' } } });
+      await fill(t, 'reason', 'delivery');
+      await t.s().choose({ kind: 'submit' });
+      expect(t.s().flow).toMatchObject({ at: 'form', arguments: { purchase: 'o1', reason: 'delivery' } });
+      expect(refusedFields(t)).toEqual({ purchase: 'Not yours' });
+      refuse = false;
+      await fill(t, 'text', 'late');
+      await t.s().choose({ kind: 'submit' });
+      expect(t.calls).toHaveLength(2);
+      expect(t.calls[1]!.key).not.toBe(t.calls[0]!.key);
+      expect(t.s().flow).toBeNull();
+    });
+
+    it('[Annuler] leaves it, nothing sent', async () => {
+      const t = await claimSetup();
+      await t.s().open();
+      await t.s().choose({ kind: 'action', action: { name: 'problem' } });
+      t.s().cancel();
+      expect(t.s().flow).toBeNull();
+      expect(t.calls).toHaveLength(0);
+    });
+  });
+
   it('problem (guest): order number and e-mail are asked only when the server asks for them', async () => {
     const t = await setup({
       list: builtins,
@@ -814,7 +1004,7 @@ describe('built-ins as the store sees them', () => {
 describe('view (what the visitor sees, owner rule 2026-12-10)', () => {
   it('the welcome shows whole, its buttons titled from the list; before it, loading and nothing else', async () => {
     const t = await setup();
-    expect(t.s().view).toEqual({ messages: [], loading: true });
+    expect(t.s().view).toEqual({ messages: [], loading: true, canType: false });
     await t.s().open();
     expect(t.s().view.loading).toBe(false);
     expect(t.s().view.messages).toMatchObject([
@@ -827,11 +1017,12 @@ describe('view (what the visitor sees, owner rule 2026-12-10)', () => {
     try {
       const t = await setup();
       await t.s().open();
-      expect(t.s().view).toEqual({ messages: [], loading: true });
+      // nothing on screen yet: typing follows the list from the first frame
+      expect(t.s().view).toEqual({ messages: [], loading: true, canType: true });
       const welcome = t.s().messages[0];
       if (!welcome) throw new Error('no welcome');
       await vi.advanceTimersByTimeAsync(getPaceDelay(welcome) - 1);
-      expect(t.s().view).toEqual({ messages: [], loading: true });
+      expect(t.s().view).toEqual({ messages: [], loading: true, canType: true });
       await vi.advanceTimersByTimeAsync(1);
       expect(t.s().view.loading).toBe(false);
       expect(t.s().view.messages).toMatchObject([{ text: 'Hello', actions: [{ title: 'Report a problem' }] }]);
@@ -916,7 +1107,7 @@ describe('misses', () => {
       route: async (r) =>
         r.text === 'report'
           ? { outcome: 'capability', name: 'problem', confidence: 0.9 }
-          : { outcome: 'clarify', text: 'Sorry?', actions: [], typing: true },
+          : { outcome: 'offtopic', text: 'Sorry?', actions: [], typing: true },
     });
     await t.s().open();
     await t.s().send('blah'); // a router miss
@@ -958,7 +1149,7 @@ describe('conversation', () => {
     await t.s().send('together?');
     expect(t.routes).toHaveLength(1);
     expect(t.calls.map((c) => c.body.arguments.question)).toEqual(['what is niacinamide', 'and retinol?', 'together?']);
-    expect(t.s().conversation).toBe('answer');
+    expect(t.s().conversation).toEqual({ name: 'answer' });
     const last = t.calls[2]?.body.history;
     expect(last).toHaveLength(3); // historyItemsMax
     expect(last?.every((h) => h.text.length <= 10)).toBe(true); // historyTextMax
@@ -966,7 +1157,23 @@ describe('conversation', () => {
     t.s().cancel();
     await t.s().send('hello');
     expect(t.routes).toHaveLength(2);
-    expect(t.s().conversation).toBe('answer');
+    expect(t.s().conversation).toEqual({ name: 'answer' });
+  });
+
+  it('a routed capability starts with the arguments the router set (an entity verb\'s table), every message after it too', async () => {
+    const t = await setup({
+      route: async () => ({ outcome: 'capability', name: 'answer', arguments: { table: 'products' }, confidence: 0.9 }),
+      call: async (_n, body) => complete({ text: `re: ${String(body.arguments.question)}` }),
+    });
+    await t.s().open();
+    await t.s().send('a cream for dry skin');
+    await t.s().send('no perfume');
+    expect(t.routes).toHaveLength(1);
+    expect(t.calls.map((c) => c.body.arguments)).toEqual([
+      { table: 'products', question: 'a cream for dry skin' },
+      { table: 'products', question: 'no perfume' },
+    ]);
+    expect(t.s().conversation).toEqual({ name: 'answer', arguments: { table: 'products' } });
   });
 
   it('cards, a group or links are the answer\'s own buttons: [Annuler] alone under them; under text, nothing', async () => {
@@ -991,10 +1198,10 @@ describe('conversation', () => {
     expect(t.s().view.messages.at(-1)?.live).toEqual({ cancel: true });
   });
 
-  it("a router clarify reply shows its own buttons (the scope the server sent), under the reply only", async () => {
+  it("a router offtopic reply shows its own buttons (the scope the server sent), under the reply only", async () => {
     const t = await setup({
       route: async () => ({
-        outcome: 'clarify',
+        outcome: 'offtopic',
         text: 'Sorry?',
         actions: [{ name: 'problem', title: 'Report a problem' }, { name: 'contact', title: 'Contact us' }],
         typing: true,
@@ -1076,6 +1283,67 @@ describe('server refusals', () => {
     expect(t.s().flow).toMatchObject({ at: 'summary', key: t.calls[0]?.key });
   });
 
+  it('a read the server failed: contact and a retry, which sends the same call again in place of the error', async () => {
+    let down = true;
+    const t = await setup({
+      route: async () => ({ outcome: 'capability', name: 'search', confidence: 0.9 }),
+      call: async () => {
+        if (down) throw refused('internal');
+        return complete();
+      },
+    });
+    await t.s().open();
+    await t.s().send('serum');
+    expect(t.s().messages.at(-1)).toMatchObject({ error: 'server', actions: [{ name: 'contact' }] });
+    expect(t.s().failed?.messageId).toBe(t.s().messages.at(-1)?.id);
+    down = false;
+    await t.s().choose({ kind: 'retry' });
+    expect(t.calls).toHaveLength(2);
+    expect(t.calls[1]?.body).toEqual(t.calls[0]?.body);
+    expect(t.routes).toHaveLength(1);
+    expect(t.s().messages.some((m) => m.error)).toBe(false);
+    expect(t.s().failed).toBeNull();
+  });
+
+  it('a read no server answered: a retry, without contact, which sends the same call again', async () => {
+    let down = true;
+    const t = await setup({
+      route: async () => ({ outcome: 'capability', name: 'search', confidence: 0.9 }),
+      call: async () => {
+        if (down) throw refused();
+        return complete();
+      },
+    });
+    await t.s().open();
+    await t.s().send('serum');
+    expect(t.s().messages.at(-1)).toMatchObject({ error: 'network' });
+    expect(t.s().messages.at(-1)?.actions ?? []).toEqual([]);
+    expect(t.s().failed?.messageId).toBe(t.s().messages.at(-1)?.id);
+    down = false;
+    await t.s().choose({ kind: 'retry' });
+    expect(t.calls[1]?.body).toEqual(t.calls[0]?.body);
+    expect(t.s().messages.some((m) => m.error)).toBe(false);
+    expect(t.s().failed).toBeNull();
+  });
+
+  it('a typed message the server failed to route: the retry routes it again, with one visitor bubble', async () => {
+    let down = true;
+    const t = await setup({
+      route: async () => {
+        if (down) throw refused('internal');
+        return { outcome: 'offtopic', text: 'Sorry?', actions: [], typing: true };
+      },
+    });
+    await t.s().open();
+    await t.s().send('hello');
+    expect(t.s().messages.at(-1)).toMatchObject({ error: 'server' });
+    down = false;
+    await t.s().choose({ kind: 'retry' });
+    expect(t.routes.map((r) => r.text)).toEqual(['hello', 'hello']);
+    expect(t.s().messages.filter((m) => m.actor === 'user')).toHaveLength(1);
+    expect(t.s().messages.at(-1)).toMatchObject({ text: 'Sorry?' });
+  });
+
   it('422: key-reused message, summary kept, key dropped', async () => {
     const t = await setup({
       route: async () => ({ outcome: 'capability', name: 'problem', confidence: 0.9 }),
@@ -1147,6 +1415,38 @@ describe('user change', () => {
     expect(t.lists).toHaveLength(2);
   });
 
+  it("one account's window state never shows to the next: sign-out, then another account", async () => {
+    const t = await setup({
+      call: async (name) => (name === 'history' ? complete({ conversations: [past('a')] }) : complete()),
+    });
+    await t.s().setUser('u1');
+    await t.s().open();
+    await t.s().openHistory();
+    const welcome = t.s().messages[0]!;
+    t.s().see(welcome.id);
+    t.s().reopen(welcome.id);
+    t.s().setDictation('listening', { fr: 'available' });
+    expect(t.s().historyView).not.toBeNull();
+    await t.s().setUser(null);
+    await t.s().setUser('u2');
+    expect(t.s()).toMatchObject({ historyView: null, seen: null, reopened: [], userId: 'u2' });
+    expect(t.s().dictation).toEqual({ status: 'idle', support: { fr: 'available' } });
+  });
+
+  it("a History read answered for the previous account after the switch is ignored", async () => {
+    const gate = deferred<CapabilityResult>();
+    const t = await setup({
+      call: (name) => (name === 'history' ? gate.promise : Promise.resolve(complete())),
+    });
+    await t.s().setUser('u1');
+    await t.s().open();
+    const reading = t.s().openHistory();
+    await t.s().setUser(null);
+    gate.resolve(complete({ conversations: [past('a')] }));
+    await reading;
+    expect(t.s().historyView).toBeNull();
+  });
+
   it('restart asks for a new context', async () => {
     const t = await setup({ list: async (r) => listOf(r.contextId ?? `ctx-${Math.random()}`) });
     await t.s().open();
@@ -1165,7 +1465,7 @@ describe('ratings', () => {
       route: async (r) =>
         r.text === 'serum'
           ? { outcome: 'capability', name: 'search', confidence: 0.9, _meta: { seq: 4 } }
-          : { outcome: 'clarify', text: 'Sorry?', actions: [], typing: true, _meta: { seq: 6 } },
+          : { outcome: 'offtopic', text: 'Sorry?', actions: [], typing: true, _meta: { seq: 6 } },
       call: async () => ({ ...complete(), _meta: { seq: 5 } }),
     });
     await t.s().open();
@@ -1243,23 +1543,166 @@ describe('ratings', () => {
     expect(t.s().ratings).toEqual({ [answer.id]: 'down' });
   });
 
-  it("a past conversation's answer is rated in its own context; a refusal is the bot's message", async () => {
+  it("a past conversation's answer is rated in its own context, shown once recorded; a refusal is the bot's message", async () => {
     let refuse = false;
     const t = await setup({
       call: async (name) =>
-        name === 'rate' && refuse
-          ? { resultType: 'complete', isError: true, issues: [{ path: 'seq', message: 'Unknown answer' }] }
-          : complete({ rated: true }),
+        name === 'history'
+          ? complete({ conversations: [past('old-ctx', 'down')] })
+          : name === 'rate' && refuse
+            ? { resultType: 'complete', isError: true, issues: [{ path: 'seq', message: 'Unknown answer' }] }
+            : complete({ rated: true }),
     });
     await t.s().open();
-    expect(await t.s().ratePast('old-ctx', 3, 'up')).toBe(true);
+    await t.s().openHistory();
+    t.s().showPast('old-ctx');
+    expect(t.s().historyView).toMatchObject({ at: 'past', contextId: 'old-ctx', ratings: { 'past:3:bot': 'down' } });
+    await t.s().ratePast(3, 'up');
     expect(t.calls.at(-1)).toMatchObject({
       name: 'rate',
       body: { contextId: 'ctx-1', arguments: { seq: 3, value: 'up', contextId: 'old-ctx' } },
     });
+    expect(t.s().historyView).toMatchObject({ ratings: { 'past:3:bot': 'up' } });
     refuse = true;
-    expect(await t.s().ratePast('old-ctx', 99, 'up')).toBe(false);
+    await t.s().ratePast(3, null);
+    expect(t.s().historyView).toMatchObject({ ratings: { 'past:3:bot': 'up' } });
     expect(t.s().messages.at(-1)).toMatchObject({ actor: 'bot', error: 'server', text: 'Unknown answer', capability: 'rate' });
+  });
+});
+
+/** One of the visitor's past conversations as the `history` capability returns it: one exchange (turn 3). */
+const past = (contextId: string, rating: ChatRating | null = null): ChatPastConversation => ({
+  contextId,
+  startedAt: '2026-12-01T10:00:00.000Z',
+  lastAt: '2026-12-01T10:01:00.000Z',
+  messages: [{ at: '2026-12-01T10:00:00.000Z', seq: 3, text: 'Where is my parcel', reply: 'It shipped', rating }],
+});
+
+describe('History (in the store: a remounted window shows the same)', () => {
+  it('lists the past conversations with something said, the current one left out, the latest five; opens one read-only', async () => {
+    const t = await setup({
+      call: async (name) =>
+        name === 'history'
+          ? complete({
+              conversations: [past('ctx-1'), { ...past('empty'), messages: [] }, ...['a', 'b', 'c', 'd', 'e', 'f'].map((id) => past(id))],
+            })
+          : complete(),
+    });
+    await t.s().open();
+    const reading = t.s().openHistory();
+    expect(t.s().historyView).toEqual({ at: 'list', rows: null, failed: false });
+    await reading;
+    const listed = t.s().historyView;
+    expect(listed?.at === 'list' ? listed.rows?.map((row) => row.contextId) : null).toEqual(['a', 'b', 'c', 'd', 'e']);
+    t.s().showPast('b');
+    expect(t.s().historyView).toMatchObject({
+      at: 'past',
+      contextId: 'b',
+      messages: [
+        { actor: 'user', text: 'Where is my parcel', seq: 3 },
+        { id: 'past:3:bot', actor: 'bot', text: 'It shipped', seq: 3 },
+      ],
+    });
+    t.s().closeHistory();
+    expect(t.s().historyView).toBeNull();
+  });
+
+  it("a read answered after the visitor moved on is dropped; a failed read is the list's notice", async () => {
+    const gate = deferred<CapabilityResult>();
+    let down = false;
+    const t = await setup({
+      call: (name) =>
+        name !== 'history' ? Promise.resolve(complete()) : down ? Promise.reject(refused('internal')) : gate.promise,
+    });
+    await t.s().open();
+    const reading = t.s().openHistory();
+    t.s().closeHistory();
+    gate.resolve(complete({ conversations: [past('a')] }));
+    await reading;
+    expect(t.s().historyView).toBeNull();
+    down = true;
+    await t.s().openHistory();
+    expect(t.s().historyView).toEqual({ at: 'list', rows: [], failed: true });
+  });
+
+  it('« New » shows the new conversation: History closes', async () => {
+    const t = await setup({ call: async (name) => (name === 'history' ? complete({ conversations: [past('a')] }) : complete()) });
+    await t.s().open();
+    await t.s().send('blah');
+    await t.s().openHistory();
+    await t.s().restart();
+    expect(t.s().historyView).toBeNull();
+  });
+});
+
+describe('unavailable (the first list not read, owner 2026-12-15)', () => {
+  it('a failing first list: error and nothing loading; a retry shows the dots, error until it answers, then the welcome', async () => {
+    let down = true;
+    const t = await setup({
+      list: async (r) => {
+        if (down) throw refused('internal');
+        return listOf(r.contextId ?? 'ctx-1');
+      },
+    });
+    await t.s().open();
+    await settled();
+    expect(t.s()).toMatchObject({ status: 'error', busy: false });
+    expect(t.s().view).toEqual({ messages: [], loading: false, canType: false });
+    down = false;
+    const retrying = t.s().retry();
+    await settled();
+    expect(t.s()).toMatchObject({ status: 'error', view: { loading: true } });
+    await retrying;
+    await settled();
+    expect(t.s().status).toBe('ready');
+    expect(t.s().view.messages).toMatchObject([{ actor: 'bot', text: 'Hello' }]);
+  });
+});
+
+describe("the window's state (owner 2026-12-15: it survives the panel's remounts)", () => {
+  it('typing stays open or closed as shown while loading, then follows the turn shown', async () => {
+    const gate = deferred<RouteResult>();
+    const t = await setup({ route: () => gate.promise });
+    await t.s().open();
+    await settled();
+    expect(t.s().view.canType).toBe(true);
+    const sending = t.s().send('hi');
+    await settled();
+    t.store.setState({ list: { ...t.s().list!, typing: false } });
+    await settled();
+    expect(t.s().view).toMatchObject({ loading: true, canType: true });
+    gate.resolve({ outcome: 'offtopic', text: 'Sorry?', actions: [], typing: false });
+    await sending;
+    await settled();
+    expect(t.s().view).toMatchObject({ loading: false, canType: false });
+  });
+
+  it('opening marks the window opened and takes the teaser away', async () => {
+    const t = await setup();
+    t.s().showTeaser(true);
+    expect(t.s()).toMatchObject({ opened: false, teaserShown: true });
+    await t.s().open();
+    expect(t.s()).toMatchObject({ opened: true, teaserShown: false });
+  });
+
+  it('the last message seen; buttons a pencil brought back, until one of them is pressed', async () => {
+    const t = await setup();
+    await t.s().open();
+    const welcome = t.s().messages[0]!;
+    t.s().see(welcome.id);
+    expect(t.s().seen).toBe(welcome.id);
+    t.s().reopen(welcome.id);
+    expect(t.s().reopened).toEqual([welcome.id]);
+    await t.s().choose({ kind: 'action', action: { name: 'problem' }, from: { messageId: welcome.id, index: 0 } });
+    expect(t.s().reopened).toEqual([]);
+  });
+
+  it("dictation: the device's support kept per language, with the microphone's state", async () => {
+    const t = await setup();
+    t.s().setDictation('checking');
+    t.s().setDictation('listening', { fr: 'available' });
+    t.s().setDictation('idle', { en: 'unavailable' });
+    expect(t.s().dictation).toEqual({ status: 'idle', support: { fr: 'available', en: 'unavailable' } });
   });
 });
 
@@ -1308,7 +1751,7 @@ describe('delivery (ticks)', () => {
       route: async (r) =>
         r.text === 'serum'
           ? { outcome: 'capability', name: 'search', confidence: 0.9, _meta: { seq: 4 } }
-          : { outcome: 'clarify', text: 'Sorry?', actions: [], typing: true },
+          : { outcome: 'offtopic', text: 'Sorry?', actions: [], typing: true },
       call: async () => gate.promise,
     });
     await t.s().open();
@@ -1341,6 +1784,7 @@ describe('persistence', () => {
       contextId: 'ctx-9',
       messages: [{ id: 'm1', actor: 'user', at: '2026-12-09T09:00:00Z', text: 'earlier' }],
       flow: null,
+      failed: null,
       conversation: null,
       misses: 1,
       ratings: {},
@@ -1362,6 +1806,39 @@ describe('persistence', () => {
     // the same visitor after a reload: nothing to refetch
     await t.s().setUser(null);
     expect(t.lists).toHaveLength(1);
+  });
+
+  // REGRESSION: a guest's question whose page closed before the answer stayed without an answer,
+  // a button or a retry
+  it.each(['call', 'route'] as const)('a page closed before the answer (%s): the question offers its retry', async (at) => {
+    const search = { outcome: 'capability', name: 'search', confidence: 0.9 } as const;
+    let leave = () => {};
+    const closed = new Promise<never>((_, reject) => {
+      leave = () => reject(refused());
+    });
+    const t = await setup({
+      route: async () => (at === 'route' ? closed : search),
+      call: async () => closed,
+      realUuid: true,
+    });
+    await t.s().open();
+    const sending = t.s().send('serum');
+    await vi.waitFor(() => expect(at === 'route' ? t.routes : t.calls).toHaveLength(1));
+    // what the closed page left in storage; its request then ends, since `reload` keeps this
+    // store's busy count where a real page starts a new one
+    const left = window.localStorage.getItem(KEY)!;
+    leave();
+    await sending;
+    window.localStorage.setItem(KEY, left);
+    await reload();
+    const reloaded = await setup({ route: async () => search, call: async () => complete(), realUuid: true });
+    await reloaded.s().open();
+    await vi.waitFor(() => expect(reloaded.s().view.messages.at(-1)?.live).toMatchObject({ retry: true }));
+    await reloaded.s().choose({ kind: 'retry' });
+    expect(reloaded.calls).toHaveLength(1);
+    expect(reloaded.s().messages.filter((m) => m.actor === 'user').map((m) => m.text)).toEqual(['serum']);
+    expect(reloaded.s().messages.at(-1)?.actor).toBe('bot');
+    expect(stored().state.failed).toBeNull();
   });
 
   it('nothing is stored before the visitor acts: a reload reads a new welcome', async () => {
@@ -1561,7 +2038,7 @@ describe("signed in: the conversation is the server's (owner 2026-12-10, S1)", (
         at: '2026-12-09T09:30:00.000Z',
         text: 'blah',
         capability: null,
-        message: { outcome: 'clarify', text: 'Sorry?', actions: [], typing: true },
+        message: { outcome: 'offtopic', text: 'Sorry?', actions: [], typing: true },
         rating: null,
       },
     ];

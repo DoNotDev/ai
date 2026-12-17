@@ -100,32 +100,24 @@ export function getChatbotHostHook(): UseChatbotHost {
 }
 
 /**
- * How the launcher looks, known before the bot's code loads: the framework renders the launcher
- * in the server HTML, so it cannot come from the host hook (a hook of live app state that runs
- * only once the bot's code is loaded).
+ * How the launcher looks: static, so apart from the host hook (a hook of live app state, run by
+ * the bot), and read by the light code of the page that draws the launcher.
  */
 export interface ChatbotLauncherOptions {
   /**
-   * Avatar of the launcher and, small, of the panel header (`placement`). Rendered in the server HTML: a pure component of static data,
-   * with the idle motion in CSS. Default: the framework's bot icon.
+   * Avatar of the launcher and, small, of the panel header (`placement`): a pure component of
+   * static data, with the idle motion in CSS. Default: the framework's bot icon.
    */
   avatar?: ChatAvatar;
   /** Accessible name of the launcher, an i18n key (`ns:key`). Default: `ai:chatbot.defaults.launcher`. */
   label?: string;
-  /**
-   * Load the bot's code this many milliseconds after the page loaded, without a tap. Needed for
-   * what only the running bot can do on its own: the host's `teaser` (set it to the teaser's
-   * delay) and `widget.defaultOpen`. Absent (the default): the code loads on intent only (a tap,
-   * or the pointer or focus reaching the launcher).
-   */
-  preloadAfterMs?: number;
 }
 
 const builtinLauncher: ChatbotLauncherOptions = {};
 let registeredLauncher: ChatbotLauncherOptions = builtinLauncher;
 
 /**
- * Registers how the launcher looks (avatar, label, preload). Call it once at module load, next to
+ * Registers how the launcher looks (avatar, label). Call it once at module load, next to
  * `registerChatbotHost`. Not registered: the framework's bot icon and `ai:chatbot.defaults.launcher`.
  *
  * @param options - Launcher options
@@ -135,7 +127,6 @@ let registeredLauncher: ChatbotLauncherOptions = builtinLauncher;
  * registerChatbotLauncher({
  *   avatar: ({ placement, speaking, t }) => <ShopAvatar placement={placement} speaking={speaking} label={t('shop:chat.title')} />,
  *   label: 'shop:chat.launcher',
- *   preloadAfterMs: 8000, // the host's teaser shows after 8 s: its code must be there
  * });
  * ```
  */

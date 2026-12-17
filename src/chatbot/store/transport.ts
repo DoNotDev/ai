@@ -4,7 +4,7 @@
  * @fileoverview The chatbot store's transport over the app's `callable` provider
  * @description Reaches the one deployed `ai` function (`AI_ROUTE.FUNCTION`) at its paths:
  * `ai/list`, `ai/route` and `ai/<capability>`, through `getProvider('callable')` (no provider
- * import). A write's idempotency key is passed as the call's `idempotencyKey` option; each provider
+ * import); a picked file goes straight to the storage URL the server signed (`upload`). A write's idempotency key is passed as the call's `idempotencyKey` option; each provider
  * sends it the way its transport can (header or body field, see `CallableOptions`). Failures are the provider's own
  * `DoNotDevError` (the server's code in `details.serverCode`), read by the store.
  *
@@ -13,7 +13,7 @@
  * @author AMBROISE PARK Consulting
  */
 
-import { AI_ROUTE, getProvider } from '@donotdev/core';
+import { AI_ROUTE, DoNotDevError, ERROR_CODES, getProvider } from '@donotdev/core';
 
 import type { ChatbotTransport } from './types';
 
@@ -37,5 +37,20 @@ export function createCallableTransport(
         body,
         idempotencyKey ? { idempotencyKey } : undefined
       ),
+    upload: async (target, file) => {
+      // the storage's signed URL, not the `ai` function: a plain PUT of the bytes
+      const sent = await fetch(target.url, {
+        method: 'PUT',
+        body: file,
+        headers: target.headers,
+        credentials: target.credentials,
+      }).catch(() => null);
+      if (!sent?.ok)
+        throw new DoNotDevError(
+          'The file could not be uploaded',
+          ERROR_CODES.UNAVAILABLE,
+          sent ? { details: { status: sent.status } } : undefined
+        );
+    },
   };
 }

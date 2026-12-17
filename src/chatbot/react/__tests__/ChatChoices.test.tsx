@@ -9,7 +9,7 @@ afterEach(cleanup);
 const buttons = () => [...document.querySelectorAll<HTMLButtonElement>('button')];
 
 describe('ChatChoices (owner 2026-12-09: the visitor\'s answers, on their side)', () => {
-  it('every reply is its own button in a column at the end side; all disabled while the bot answers', () => {
+  it('every reply is its own button, side by side and wrapping, each growing to fill its row; all disabled while the bot answers', () => {
     const replies = [
       { id: 'a', label: 'a' },
       { id: 'b', label: 'b' },
@@ -17,16 +17,45 @@ describe('ChatChoices (owner 2026-12-09: the visitor\'s answers, on their side)'
       { id: 'd', label: 'd', disabled: true },
     ];
     const onPick = vi.fn();
-    const view = render(<ChatChoices replies={replies} title="q" onPick={onPick} compact={false} />);
+    const view = render(<ChatChoices replies={replies} title="q" onPick={onPick} />);
     const toolbar = document.querySelector<HTMLElement>('[role=toolbar]')!;
     expect(toolbar.getAttribute('aria-label')).toBe('q');
-    expect(toolbar.style.alignItems).toBe('flex-end');
+    const row = buttons()[0]!.parentElement!;
+    expect(row.style.flexDirection).toBe('row');
+    expect(row.style.flexWrap).toBe('wrap');
+    expect(row.style.justifyContent).toBe('');
+    expect(buttons()[0]!.style.flexGrow).toBe('1');
     expect(buttons().map((b) => b.textContent)).toEqual(['a', 'b', 'c', 'd']);
     expect(buttons().map((b) => b.disabled)).toEqual([false, false, false, true]);
     fireEvent.click(buttons()[1]!);
     expect(onPick).toHaveBeenCalledWith('b');
-    view.rerender(<ChatChoices replies={replies} title="q" onPick={onPick} compact={false} disabled />);
+    view.rerender(<ChatChoices replies={replies} title="q" onPick={onPick} disabled />);
     expect(buttons().every((b) => b.disabled)).toBe(true);
+  });
+
+  it('a step\'s actions are one row under its answers: the one that goes on filled, [Cancel] bare text', () => {
+    const onPick = vi.fn();
+    render(
+      <ChatChoices
+        replies={[{ id: 'a', label: 'a' }]}
+        actions={[
+          { id: 'confirm', label: 'confirm', look: 'primary' },
+          { id: 'cancel', label: 'cancel', look: 'quiet' },
+        ]}
+        leading={<span>camera</span>}
+        title="q"
+        onPick={onPick}
+      />
+    );
+    expect(document.querySelectorAll('[role=toolbar]')).toHaveLength(1);
+    const [answer, confirm, cancel] = buttons();
+    expect(confirm!.parentElement!.textContent).toBe('cameraconfirmcancel');
+    expect(answer!.parentElement).not.toBe(confirm!.parentElement);
+    expect(confirm!.style.background).toBe('var(--chat-reply)');
+    expect(cancel!.style.background).toBe('transparent');
+    expect(cancel!.style.flexGrow).toBe('0');
+    fireEvent.click(confirm!);
+    expect(onPick).toHaveBeenCalledWith('confirm');
   });
 
   it('brought back by the pencil: the pick is marked (for screen readers too) and takes the focus', () => {
@@ -37,8 +66,8 @@ describe('ChatChoices (owner 2026-12-09: the visitor\'s answers, on their side)'
           { id: 'no', label: 'no', picked: true },
         ]}
         title="q"
+        focusPicked
         onPick={vi.fn()}
-        compact
       />
     );
     expect(buttons().map((b) => b.textContent)).toEqual(['yes', 'nochatbot.picked']);

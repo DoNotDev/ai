@@ -6,8 +6,12 @@
  * from the JSON Schema `list` returned (or a server `input_required` request). Only the MCP
  * elicitation form subset is steppable: flat string (formats email, uri, date, date-time and the
  * app's named formats), number / integer, boolean, single-select enum (`oneOf` / `anyOf` of
- * `{ const, title }`, or a plain `enum`) and multi-select enum. Anything else is left to the
- * server (it was refused at definition when required and not filled). The answer check is typing
+ * `{ const, title }`, or a plain `enum`) and multi-select enum; plus file arguments (`x-mcp-file`,
+ * one file or an array: a `files` step the widget draws as its picker, answered with `File`s). Anything else is left to the
+ * server (it was refused at definition when required and not filled). A question or a choice
+ * may carry the earlier answers it needs (`AI_WHEN_MARKER`):
+ * `askedStep` is the one rule of what is asked (and of what `AI_REQUIRED_WHEN_MARKER` makes required),
+ * `fittingArguments` of the answers kept, `formAnswers` of those a form holds. The answer check is typing
  * comfort only: the server validates every call again. A text step's own `maxLength` is the cap
  * of the field typing its answer (`typedTextMax`).
  *
@@ -16,7 +20,8 @@
  * @author AMBROISE PARK Consulting
  */
 
-import type { ChatStepView, JsonSchema } from '@donotdev/core';
+import { AI_LINKS_MARKER, AI_REQUIRED_WHEN_MARKER, AI_WHEN_MARKER, aiFileField } from '@donotdev/core';
+import type { AIAskWhen, AIFileRef, ChatStepLink, ChatStepOption, ChatStepView, JsonSchema } from '@donotdev/core';
 
 import type { ChatAnswerCheck } from './types';
 
@@ -38,11 +43,28 @@ function str(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
+/** The earlier answers a property or an option needs (`AI_WHEN_MARKER`), as the server wrote them. */
+function whenOf(schema: Json): { when?: AIAskWhen } {
+  return isRecord(schema[AI_WHEN_MARKER]) ? { when: schema[AI_WHEN_MARKER] as AIAskWhen } : {};
+}
+
+/** The links of a property (`AI_LINKS_MARKER`), as the server wrote them. */
+function linksOf(property: Json): { links?: ChatStepLink[] } {
+  const links = property[AI_LINKS_MARKER];
+  return Array.isArray(links)
+    ? { links: links.map((link: Json) => ({ title: String(link.title), url: String(link.url), ...whenOf(link) })) }
+    : {};
+}
+
 /** Enum options of a property (titled `oneOf` / `anyOf`, or a plain `enum`), or null. */
-function optionsOf(property: Json): { value: unknown; title: string }[] | null {
+function optionsOf(property: Json): ChatStepOption[] | null {
   const titled = property.oneOf ?? property.anyOf;
   if (Array.isArray(titled) && titled.length > 0 && titled.every((o) => isRecord(o) && 'const' in o))
-    return titled.map((o: Json) => ({ value: o.const, title: str(o.title) ?? String(o.const) }));
+    return titled.map((o: Json) => ({
+      value: o.const,
+      title: str(o.title) ?? String(o.const),
+      ...whenOf(o),
+    }));
   if (Array.isArray(property.enum) && property.enum.length > 0)
     return property.enum.map((value: unknown) => ({ value, title: String(value) }));
   return null;
@@ -59,8 +81,16 @@ function stepOf(
     field,
     title: str(property.title) ?? field,
     ...(typeof property.description === 'string' ? { description: property.description } : {}),
+    ...whenOf(property),
+    ...(isRecord(property[AI_REQUIRED_WHEN_MARKER])
+      ? { requiredWhen: property[AI_REQUIRED_WHEN_MARKER] as AIAskWhen }
+      : {}),
+    ...linksOf(property),
     required,
   };
+  // a file argument (`x-mcp-file`): the widget's picker, never typed
+  const file = aiFileField(property);
+  if (file) return { ...base, kind: 'files', accept: file.rule.accept, maxSize: file.rule.maxSize, max: file.max };
   const options = optionsOf(property);
   if (options) return { ...base, kind: 'enum', options };
   const bounds = (min: unknown, max: unknown) => ({
@@ -127,6 +157,82 @@ export function stepsFromSchema(
   return steps;
 }
 
+/** Whether the earlier answers a question or an option needs were given (none needed: always). */
+function holds(when: AIAskWhen | undefined, answers: Json): boolean {
+  return Object.entries(when ?? {}).every(([field, values]) =>
+    [answers[field]].flat().some((answer) => values.includes(answer))
+  );
+}
+
+/**
+ * A step as it is asked after `answers`: only the options and links they leave, required when they
+ * make it so. Null when it is not asked (its `when` does not hold, or no option is left).
+ *
+ * @param step - A step of the flow
+ * @param answers - The flow's arguments so far
+ * @returns The step to show and check, or null
+ */
+export function askedStep(step: ChatStepView, answers: Json): ChatStepView | null {
+  if (!holds(step.when, answers)) return null;
+  const { links, ...rest } = step;
+  const shown = links?.filter((link) => holds(link.when, answers)) ?? [];
+  const asked: ChatStepView = {
+    ...rest,
+    ...(shown.length > 0 ? { links: shown } : {}),
+    required: step.required || (step.requiredWhen !== undefined && holds(step.requiredWhen, answers)),
+  };
+  if (!asked.options?.some((option) => option.when)) return asked;
+  const options = asked.options.filter((option) => holds(option.when, answers));
+  return options.length > 0 ? { ...asked, options } : null;
+}
+
+/** Whether an answer still fits its step as asked: asked at all, and one of its options. */
+function fits(asked: ChatStepView | null, value: unknown): boolean {
+  return (
+    asked !== null &&
+    (value === undefined ||
+      !asked.options ||
+      [value].flat().every((v) => asked.options?.some((option) => Object.is(option.value, v))))
+  );
+}
+
+/**
+ * The answers that still fit their steps, read in order: one whose step is not asked any more
+ * (an earlier answer changed), or that is none of its options (another purchase's item, a preset
+ * the caller may not choose), is dropped, so its step is asked again.
+ *
+ * @param steps - The flow's steps
+ * @param given - The flow's arguments (those without a step are kept)
+ * @returns The arguments to keep
+ */
+export function fittingArguments(steps: readonly ChatStepView[], given: Json): Record<string, unknown> {
+  const kept: Record<string, unknown> = { ...given };
+  for (const step of steps) {
+    if (step.field in kept && !fits(askedStep(step, kept), kept[step.field])) delete kept[step.field];
+  }
+  return kept;
+}
+
+/**
+ * A form's answers, read in order: those that fit (as {@link fittingArguments}), and a required
+ * choice with one option left is that option (nothing to ask).
+ *
+ * @param steps - The form's steps
+ * @param given - The answers so far
+ * @returns The answers the form holds
+ */
+export function formAnswers(steps: readonly ChatStepView[], given: Json): Record<string, unknown> {
+  const kept: Record<string, unknown> = { ...given };
+  for (const step of steps) {
+    const asked = askedStep(step, kept);
+    if (!fits(asked, kept[step.field])) delete kept[step.field];
+    if (kept[step.field] !== undefined || !asked?.required || asked.options?.length !== 1) continue;
+    const [only] = asked.options;
+    kept[step.field] = step.kind === 'multi' ? [only!.value] : only!.value;
+  }
+  return kept;
+}
+
 /**
  * Most characters of one typed message: a text step's own `maxLength` (a report's text takes
  * `AI_LIMITS.REPORT_TEXT_MAX`), else the list's `textMax` (what the router takes).
@@ -161,7 +267,7 @@ function fitsFormat(format: string | undefined, text: string): boolean {
 
 /** The option a press or a typed text names: its value, or its title / value typed (any case). */
 function pick(
-  options: readonly { value: unknown; title: string }[],
+  options: readonly ChatStepOption[],
   raw: unknown
 ): { value: unknown } | null {
   const pressed = options.find((o) => Object.is(o.value, raw));
@@ -173,6 +279,11 @@ function pick(
       (o) => o.title.toLowerCase() === typed || String(o.value).toLowerCase() === typed
     ) ?? null
   );
+}
+
+/** A picked file, or the reference of one picked before. */
+function isFile(value: unknown): value is File | AIFileRef {
+  return value instanceof File || (isRecord(value) && 'id' in value && 'mimeType' in value);
 }
 
 function outside(step: ChatStepView, n: number): boolean {
@@ -228,6 +339,17 @@ export function checkAnswer(step: ChatStepView, raw: unknown): ChatAnswerCheck {
         if (!values.some((v) => Object.is(v, option.value))) values.push(option.value);
       }
       return outside(step, values.length) ? { ok: false, reason: 'length' } : { ok: true, value: values };
+    }
+    case 'files': {
+      // picked files, or the references of those picked before (a typed text is no file); each of
+      // an accepted type and size
+      const files = [raw].flat();
+      if (!files.every(isFile)) return { ok: false, reason: 'file' };
+      if (outside(step, files.length)) return { ok: false, reason: 'length' };
+      const accepted = (file: File | AIFileRef) =>
+        (step.accept ?? []).includes(file instanceof File ? file.type : file.mimeType) &&
+        (step.maxSize === undefined || file.size <= step.maxSize);
+      return files.every(accepted) ? { ok: true, value: raw } : { ok: false, reason: 'file' };
     }
   }
 }

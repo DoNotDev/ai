@@ -4,8 +4,8 @@
 /**
  * @fileoverview The visitor's account id for the bot
  * @description The signed-in visitor's id from `@donotdev/auth` (an optional peer, imported
- * synchronously: the bundler aliases it to an empty module when the app does not install it, see
- * GRACEFUL_DEGRADATION.md), handed to the chatbot store (`setUser`): a user change makes the store
+ * synchronously by name: the bundler resolves it to `undefined` names when the app does not
+ * install it, see GRACEFUL_DEGRADATION.md), handed to the chatbot store (`setUser`): a user change makes the store
  * read the server's list again (the server's adoption rule decides the context). Nothing else:
  * what the visitor may use is the server's. Without auth every visitor is a guest.
  *
@@ -14,12 +14,12 @@
  * @author AMBROISE PARK Consulting
  */
 
-import * as authModule from '@donotdev/auth';
+import { useAuth } from '@donotdev/auth';
 import { FEATURE_STATUS } from '@donotdev/core';
 import type { AuthAPI } from '@donotdev/core';
 
-// why: @donotdev/auth is an optional peer — the bundler aliases it to an empty module when absent
-const realUseAuth = authModule?.useAuth as
+// why: @donotdev/auth is an optional peer — a named import (never a namespace) that is undefined when absent
+const realUseAuth = useAuth as
   | (<K extends keyof AuthAPI>(key: K) => AuthAPI[K])
   | undefined;
 

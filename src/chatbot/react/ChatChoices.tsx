@@ -4,23 +4,26 @@
 /**
  * @fileoverview Chat reply buttons
  * @description The visitor's answers to a bot question, on the visitor's side (owner 2026-12-09:
- * « those are MY answers »): every choice is its own button, stacked under the bot's bubble and
- * aligned to the visitor's end of the transcript, none hidden behind a list. Each is a pill in
- * `--chat-reply` on `--chat-reply-background` (default the visitor's bubble colour,
- * `--chat-bubble-out`), in a column: touch-target tall on the phone, 36px in the docked desktop
- * panel. A tap becomes the visitor's own message (the pick bubble, `ChatMessageView`) and the buttons go; the
+ * « those are MY answers »): every choice is its own button, under the bot's bubble, side by side
+ * and wrapping, none hidden behind a list. Each row is filled edge to edge: the replies of a row
+ * share its whole width (owner 2026-12-15: « [ Oui ] [ Non ] », no blank space). Each is a
+ * rounded rectangle (`--radius-interactive`) in `--chat-reply` on `--chat-reply-background` (default the visitor's bubble colour,
+ * `--chat-bubble-out`), at the bot's compact control height (`--chat-control`, 36px). A tap
+ * becomes the visitor's own message (the pick bubble, `ChatMessageView`) and the buttons go; the
  * pencil on that bubble brings them back, the pick marked (a check, a tint) and focused (D5:
  * every menu stays answerable). A reply that cannot be picked now (its condition is false) is
- * disabled. Keyboard (W6, W6b): each menu is a framework `Toolbar` (Radix Toolbar, WAI-ARIA APG
+ * disabled. What a step does with its answers is a row of its own under them (`actions`, owner
+ * 2026-12-16): the one that goes on ([Valider], [Envoyer]) filled, taking the space left, [Annuler]
+ * bare text at the end. Keyboard (W6, W6b): each menu is a framework `Toolbar` (Radix Toolbar, WAI-ARIA APG
  * toolbar: one tab stop, entered on the reply last focused, else the first enabled one; arrows,
  * Home and End move inside it, disabled replies skipped).
  *
- * @version 0.2.0
+ * @version 0.3.0
  * @since 0.3.3
  * @author AMBROISE PARK Consulting
  */
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import { Check } from 'lucide-react';
 
 import {
@@ -41,19 +44,25 @@ export interface ChatReply {
   picked?: boolean;
   /** Cannot be picked now. */
   disabled?: boolean;
+  /** An action's look: `primary` goes on (filled), `quiet` leaves (bare text); else a reply's. */
+  look?: 'primary' | 'quiet';
 }
 
 /** Props of {@link ChatChoices}. */
 export interface ChatChoicesProps {
   replies: readonly ChatReply[];
-  /** Called with the picked reply's id. */
+  /** The step's actions, in one row under the replies. */
+  actions?: readonly ChatReply[];
+  /** Controls at the start of the actions' row (a files step's [camera] [attach]). */
+  leading?: ReactNode;
+  /** Called with the picked reply's (or action's) id. */
   onPick: (id: string) => void;
   /** Accessible name of the replies (the bubble's question). */
   title: string;
+  /** Brought back by the pencil of its pick: the pick takes the focus (the pencil is gone). */
+  focusPicked?: boolean;
   /** Every reply dimmed and not tappable (the bot is answering, or a new tree is loading). */
   disabled?: boolean;
-  /** Phone layout (touch): replies at the full touch-target height; else 36px (docked panel). */
-  compact: boolean;
 }
 
 /**
@@ -63,98 +72,105 @@ export interface ChatChoicesProps {
  */
 const UNAVAILABLE = { color: 'var(--muted-foreground)', cursor: 'default' } as const;
 
-/** A menu's replies: a column on the visitor's side, each pill as wide as its title. */
-const columnStyle = {
-  display: 'flex',
-  flexDirection: 'column',
-  alignItems: 'flex-end',
-  gap: 'calc(var(--gap-sm) / 2)',
-} as const;
 /**
- * A reply on the phone (touch): the full touch target (`--touch-target`).
+ * A menu's replies: side by side, wrapping; a reply grows from its title's width so each row
+ * spans the whole line (owner 2026-12-15, replacing 2026-12-13's end-aligned pills). Logical
+ * properties only.
+ */
+const rowStyle = {
+  display: 'flex',
+  flexDirection: 'row',
+  flexWrap: 'wrap',
+  gap: 'calc(var(--chat-gap) / 2)',
+} as const;
+/** The replies' row, the actions' row under it. */
+const rowsStyle = { ...rowStyle, flexDirection: 'column', flexWrap: 'nowrap' } as const;
+/**
+ * A reply: the bot's compact control height (`--chat-control`, 36px; WCAG 2.5.8 asks 24px), the
+ * same on the phone and in the docked panel.
  */
 const chipStyle = {
+  flex: '1 1 auto',
   height: 'auto',
-  minHeight: 'var(--touch-target)',
-  paddingInline: 'var(--gap-md)',
-  borderRadius: 'var(--radius-full)',
+  minHeight: 'var(--chat-control)',
+  paddingBlock: 'calc(var(--chat-gap) / 2)',
+  paddingInline: 'var(--chat-edge)',
+  borderRadius: 'var(--radius-interactive)',
   border: 'var(--border-width) solid var(--chat-reply)',
   background: 'var(--chat-reply-background)',
   color: 'var(--chat-reply)',
   fontWeight: 'var(--font-weight-medium)',
   textAlign: 'center',
 } as const;
-/**
- * A reply in the docked desktop panel (a pointer, little height): as tall as the header's icon
- * buttons (`0.75 * --touch-target`, 36px; WCAG 2.5.8 asks 24px).
- */
-const chipDockedStyle = {
-  ...chipStyle,
-  minHeight: 'calc(0.75 * var(--touch-target))',
-  paddingBlock: 'calc(var(--gap-sm) / 2)',
-} as const;
 /** The picked reply of a menu brought back: a light tint of the reply colour. */
 const PICKED = {
   background: 'color-mix(in oklab, var(--chat-reply) 12%, var(--chat-reply-background))',
 } as const;
 const OFF = { ...UNAVAILABLE, borderColor: 'var(--line-2)' } as const;
-/** Every reply look, by layout (phone or docked panel), picked mark and availability. */
+/** The action that goes on: a reply's two colours swapped, so as readable. */
+const PRIMARY = { background: 'var(--chat-reply)', color: 'var(--chat-reply-background)' } as const;
+/** The action that leaves: bare text, at the row's end when alone. */
+const quietStyle = {
+  ...chipStyle,
+  flex: '0 0 auto',
+  marginInlineStart: 'auto',
+  borderColor: 'transparent',
+  background: 'transparent',
+  color: 'var(--muted-foreground)',
+} as const;
+/** Every reply look, by picked mark (an action: by its look) and availability. */
 const CHIP_STYLES = {
-  compact: {
-    plain: { on: chipStyle, off: { ...chipStyle, ...OFF } },
-    picked: { on: { ...chipStyle, ...PICKED }, off: { ...chipStyle, ...PICKED, ...OFF } },
-  },
-  docked: {
-    plain: { on: chipDockedStyle, off: { ...chipDockedStyle, ...OFF } },
-    picked: { on: { ...chipDockedStyle, ...PICKED }, off: { ...chipDockedStyle, ...PICKED, ...OFF } },
-  },
+  plain: { on: chipStyle, off: { ...chipStyle, ...OFF } },
+  picked: { on: { ...chipStyle, ...PICKED }, off: { ...chipStyle, ...PICKED, ...OFF } },
+  primary: { on: { ...chipStyle, ...PRIMARY }, off: { ...chipStyle, ...OFF } },
+  quiet: { on: quietStyle, off: quietStyle },
 } as const;
 
 /** Data attribute marking the picked reply of a menu brought back (it takes the focus). */
 const PICKED_ATTRIBUTE = 'data-chat-picked';
 
 /**
- * A menu's replies: a column of pills on the visitor's side, under the bot's bubble. Rendered
- * while the menu is unanswered, or brought back by the pencil of its pick.
+ * A menu's replies: a wrapping row of rounded rectangles filling the line, under the bot's bubble. Rendered
+ * while the menu is unanswered, or brought back by the pencil of its pick. A step's actions make
+ * the row under them.
  */
-export function ChatChoices({ replies, onPick, title, disabled, compact }: ChatChoicesProps) {
+export function ChatChoices({ replies, actions = [], leading, onPick, title, focusPicked = false, disabled }: ChatChoicesProps) {
   const { t } = useChatShell().useTranslation('ai');
   const groupRef = useRef<HTMLDivElement>(null);
 
-  // A menu brought back by its pencil puts the focus on its pick (the pencil is gone).
   useEffect(() => {
+    if (!focusPicked) return;
     groupRef.current
       ?.querySelector<HTMLElement>(`[${PICKED_ATTRIBUTE}]`)
       ?.focus({ preventScroll: true });
-  }, []);
+  }, [focusPicked]);
+
+  const button = (reply: ChatReply) => (
+    <ToolbarButton asChild key={reply.id}>
+      <Button
+        data-chat-picked={reply.picked ? '' : undefined}
+        variant="ghost"
+        wrap
+        icon={reply.picked ? Check : undefined}
+        style={CHIP_STYLES[reply.look ?? (reply.picked ? 'picked' : 'plain')][reply.disabled ? 'off' : 'on']}
+        disabled={disabled || reply.disabled}
+        onClick={() => onPick(reply.id)}
+      >
+        {reply.label}
+        {reply.picked ? <VisuallyHidden>{t('chatbot.picked')}</VisuallyHidden> : null}
+      </Button>
+    </ToolbarButton>
+  );
 
   return (
-    <Toolbar
-      ref={groupRef}
-      orientation="vertical"
-      aria-label={title}
-      style={columnStyle}
-    >
-      {replies.map((reply) => (
-        <ToolbarButton asChild key={reply.id}>
-          <Button
-            data-chat-picked={reply.picked ? '' : undefined}
-            variant="ghost"
-            wrap
-            icon={reply.picked ? Check : undefined}
-            style={
-              CHIP_STYLES[compact ? 'compact' : 'docked'][reply.picked ? 'picked' : 'plain'][
-                reply.disabled ? 'off' : 'on'
-              ]
-            }
-            disabled={disabled || reply.disabled}
-            onClick={() => onPick(reply.id)}
-          >
-            {reply.label}
-            {reply.picked ? <VisuallyHidden>{t('chatbot.picked')}</VisuallyHidden> : null}
-          </Button>
-        </ToolbarButton>
-      ))}
+    <Toolbar ref={groupRef} orientation="horizontal" aria-label={title} style={rowsStyle}>
+      {replies.length > 0 ? <div style={rowStyle}>{replies.map(button)}</div> : null}
+      {leading || actions.length > 0 ? (
+        <div style={rowStyle}>
+          {leading}
+          {actions.map(button)}
+        </div>
+      ) : null}
     </Toolbar>
   );
 }

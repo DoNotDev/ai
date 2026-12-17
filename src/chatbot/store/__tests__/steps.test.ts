@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { checkAnswer, stepsFromSchema, typedTextMax } from '../steps';
+import { askedStep, checkAnswer, fittingArguments, formAnswers, stepsFromSchema, typedTextMax } from '../steps';
 import type { ChatStepView } from '@donotdev/core';
 
 const schema = {
@@ -116,6 +116,125 @@ describe('checkAnswer', () => {
     expect(checkAnswer(step('tags'), ['a', 'b', 'c'])).toEqual({ ok: false, reason: 'length' });
     expect(checkAnswer(step('tags'), ['z'])).toEqual({ ok: false, reason: 'option' });
     expect(checkAnswer(step('tags'), [])).toEqual({ ok: false, reason: 'required' });
+  });
+});
+
+describe('files steps (x-mcp-file)', () => {
+  const mark = { 'x-mcp-file': { accept: ['image/jpeg', 'image/png'], maxSize: 100 } };
+  const filesSchema = {
+    type: 'object',
+    properties: {
+      photo: { type: 'object', title: 'Photo', ...mark },
+      photos: { type: 'array', title: 'Photos', maxItems: 2, items: { type: 'object', ...mark } },
+    },
+    required: ['photos'],
+  } as const;
+  const steps = stepsFromSchema(filesSchema, {});
+  const step = (field: string) => steps.find((s) => s.field === field) as ChatStepView;
+  const picked = (type: string, size: number) => new File([new Uint8Array(size)], 'p', { type });
+
+  it('a marked property is a files step with its types, size and count; the array keeps maxItems', () => {
+    expect(step('photo')).toMatchObject({ kind: 'files', title: 'Photo', required: false, accept: ['image/jpeg', 'image/png'], maxSize: 100, max: 1 });
+    expect(step('photos')).toMatchObject({ kind: 'files', required: true, max: 2 });
+  });
+
+  it('checkAnswer: picked files of an accepted type and size within the count', () => {
+    const ok = [picked('image/jpeg', 100), picked('image/png', 1)];
+    expect(checkAnswer(step('photos'), ok)).toEqual({ ok: true, value: ok });
+  });
+
+  it('checkAnswer: a typed text, a wrong type, an oversize file refuses with file; too many with length', () => {
+    expect(checkAnswer(step('photos'), 'a photo')).toEqual({ ok: false, reason: 'file' });
+    expect(checkAnswer(step('photos'), ['x'])).toEqual({ ok: false, reason: 'file' });
+    expect(checkAnswer(step('photos'), [picked('image/gif', 1)])).toEqual({ ok: false, reason: 'file' });
+    expect(checkAnswer(step('photos'), [picked('image/png', 101)])).toEqual({ ok: false, reason: 'file' });
+    expect(checkAnswer(step('photos'), [picked('image/png', 1), picked('image/png', 1), picked('image/png', 1)])).toEqual({
+      ok: false,
+      reason: 'length',
+    });
+  });
+
+  it('checkAnswer: the references of files picked before pass the same check', () => {
+    const ref = { id: 'f1', name: 'p', mimeType: 'image/png', size: 100 };
+    expect(checkAnswer(step('photos'), [ref, picked('image/png', 1)])).toMatchObject({ ok: true });
+    expect(checkAnswer(step('photos'), [{ ...ref, size: 101 }])).toEqual({ ok: false, reason: 'file' });
+  });
+
+  it('checkAnswer: nothing picked is required on a required step, a skip on an optional one', () => {
+    expect(checkAnswer(step('photos'), [])).toEqual({ ok: false, reason: 'required' });
+    expect(checkAnswer(step('photos'), undefined)).toEqual({ ok: false, reason: 'required' });
+    expect(checkAnswer(step('photo'), undefined)).toEqual({ ok: true, value: undefined });
+  });
+});
+
+describe('questions depending on earlier answers (x-when, x-required-when)', () => {
+  const steps = stepsFromSchema(
+    {
+      type: 'object',
+      properties: {
+        purchase: { type: 'string', oneOf: [{ const: 'o1', title: 'KB-1' }, { const: 'o2', title: 'KB-2' }] },
+        reason: { type: 'string', enum: ['missing', 'delivery'] },
+        items: {
+          type: 'array',
+          'x-when': { reason: ['missing'] },
+          items: { anyOf: [{ const: 'a', title: 'A', 'x-when': { purchase: ['o1'] } }, { const: 'b', title: 'B', 'x-when': { purchase: ['o2'] } }] },
+        },
+      },
+      required: ['purchase', 'reason', 'items'],
+    },
+    {},
+    {}
+  );
+  const items = steps[2];
+
+  it('an optional question becomes required by an earlier answer', () => {
+    const [text] = stepsFromSchema(
+      { type: 'object', properties: { text: { type: 'string', 'x-required-when': { reason: ['other'] } } } },
+      {},
+      {}
+    );
+    expect(askedStep(text!, { reason: 'delivery' })?.required).toBe(false);
+    expect(askedStep(text!, { reason: 'other' })?.required).toBe(true);
+  });
+
+  it("a form's answers: those that fit, a required choice with one option left picked", () => {
+    expect(formAnswers(steps, {})).toEqual({});
+    expect(formAnswers(steps, { purchase: 'o1', reason: 'missing' })).toEqual({ purchase: 'o1', reason: 'missing', items: ['a'] });
+    expect(formAnswers(steps, { purchase: 'o2', reason: 'missing', items: ['a'] })).toEqual({ purchase: 'o2', reason: 'missing', items: ['b'] });
+    expect(formAnswers(steps, { purchase: 'o1', reason: 'delivery', items: ['a'] })).toEqual({ purchase: 'o1', reason: 'delivery' });
+  });
+
+  it('shows the links the answers bring, the question itself unchanged', () => {
+    const track = { title: 'Track', url: 'https://track.test/1' };
+    const [reason] = stepsFromSchema(
+      {
+        type: 'object',
+        properties: {
+          reason: { type: 'string', enum: ['missing', 'delivery'], 'x-links': [{ ...track, 'x-when': { purchase: ['o1'], reason: ['delivery'] } }] },
+        },
+        required: ['reason'],
+      },
+      {},
+      {}
+    );
+    expect(askedStep(reason!, { purchase: 'o1', reason: 'delivery' })?.links).toMatchObject([track]);
+    expect(askedStep(reason!, { purchase: 'o1', reason: 'missing' })).not.toHaveProperty('links');
+    expect(askedStep(reason!, { purchase: 'o2', reason: 'delivery' })).not.toHaveProperty('links');
+    expect(checkAnswer(reason!, 'delivery')).toEqual({ ok: true, value: 'delivery' });
+  });
+
+  it('asks a step only when the earlier answers fit, with the options they leave', () => {
+    expect(askedStep(items!, { purchase: 'o1', reason: 'delivery' })).toBeNull();
+    expect(askedStep(items!, { purchase: 'o1', reason: 'missing' })?.options?.map((o) => o.value)).toEqual(['a']);
+    expect(askedStep(items!, { purchase: 'o3', reason: 'missing' })).toBeNull();
+  });
+
+  it('drops the answers that no longer fit, keeps those without a step', () => {
+    const given = { purchase: 'o1', reason: 'missing', items: ['a'], page: '/x' };
+    expect(fittingArguments(steps, given)).toEqual(given);
+    expect(fittingArguments(steps, { ...given, purchase: 'o2' })).toEqual({ purchase: 'o2', reason: 'missing', page: '/x' });
+    expect(fittingArguments(steps, { ...given, reason: 'delivery' })).toEqual({ purchase: 'o1', reason: 'delivery', page: '/x' });
+    expect(fittingArguments(steps, { purchase: 'not-mine', reason: 'missing' })).toEqual({ reason: 'missing' });
   });
 });
 

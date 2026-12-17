@@ -6,17 +6,24 @@
  * @description Dictation into the typing field (Web Speech `SpeechRecognition` with
  * `processLocally`: audio never leaves the device). Reports `available: false` where the
  * browser cannot do it on the device, and the widget then hides the microphone. Client-only: nothing runs during the server render.
+ * Its state is the bot store's (`useChatbot('dictation')`, owner 2026-12-15): the device's support
+ * is checked once per language and page, whatever the panel's remounts; the recognition itself
+ * belongs to the mounted hook.
  *
  * GOTCHA: `SpeechRecognition.available({ processLocally: true })` crashed headless Chromium
  * (UAT browser test, 2026-11-30). It only runs when the visitor presses the microphone, never on
  * mount, so opening the chat can never take the page down.
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.3.3
  * @author AMBROISE PARK Consulting
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
+
+import type { ChatDictation } from '@donotdev/core';
+
+import { useChatbot } from '../useChatbot';
 
 /** The parts of the Web Speech recognition API the widget uses (not in TypeScript's DOM lib). */
 interface SpeechRecognitionResultLike {
@@ -42,7 +49,7 @@ interface SpeechRecognitionLike {
   onend: (() => void) | null;
 }
 
-type OnDeviceAvailability = 'available' | 'downloadable' | 'downloading' | 'unavailable';
+type OnDeviceAvailability = ChatDictation['support'][string];
 
 interface SpeechRecognitionConstructor {
   new (): SpeechRecognitionLike;
@@ -56,22 +63,23 @@ function recognitionConstructor(): SpeechRecognitionConstructor | undefined {
   return scope.SpeechRecognition;
 }
 
-/**
- * Dictation state: `checking` while on-device support is checked (first press), `installing`
- * while the language pack downloads, `listening` while the microphone is open.
- */
-export type DictationStatus = 'idle' | 'checking' | 'installing' | 'listening';
+/** The API never appears or leaves during a visit: nothing to subscribe to. */
+const noSubscribe = () => () => {};
+/** Only looks for the API (no call into it): the availability check waits for a press. */
+const hasOnDeviceApi = () => typeof recognitionConstructor()?.available === 'function';
+const onServer = () => false;
 
 /** Return of {@link useDictation}. */
 export interface UseDictationReturn {
   /**
-   * True when the browser has the on-device API and it was not found unable for `lang`. The
+   * True when the browser has the on-device API and it was not found unable for `lang`, from the
+   * first render and whether `enabled` or not (the microphone stays in place, only disabled). The
    * check itself runs on the first press.
    */
   available: boolean;
   /** True once the first press found that this device cannot dictate `lang` on the device. */
   unsupported: boolean;
-  status: DictationStatus;
+  status: ChatDictation['status'];
   /** Starts listening, or stops when already listening. */
   toggle: () => void;
 }
@@ -79,9 +87,10 @@ export interface UseDictationReturn {
 /**
  * On-device dictation with the words shown live: `onText` receives the transcript of the current
  * listening session so far (interim words included), each call replacing the previous one, until
- * the session ends. Recognition errors other than "no speech" go to `onError`.
+ * the session ends. Recognition errors other than "no speech" go to `onError`. Its state is the
+ * bot's (`useChatbot`: the page's bot, or the store a `ChatbotRuntimeProvider` gives).
  *
- * @param enabled - False: nothing is checked, `available` stays false
+ * @param enabled - False: listening stops and a press does nothing (`available` is unchanged)
  * @param lang - BCP 47 language of the speech (the widget's UI language)
  * @param onText - Receives the session's transcript so far, on every change
  * @param onError - Receives recognition failures
@@ -92,20 +101,16 @@ export function useDictation(
   onText: (text: string) => void,
   onError: (error: Error) => void
 ): UseDictationReturn {
-  /** `null` until checked (first press); checked again when the language changes. */
-  const [availability, setAvailability] = useState<OnDeviceAvailability | null>(null);
-  const [status, setStatus] = useState<DictationStatus>('idle');
-  const [hasApi, setHasApi] = useState(false);
+  const { status, support } = useChatbot('dictation');
+  const setDictation = useChatbot('setDictation');
+  /** Undefined until checked: the first press in this language. */
+  const availability: OnDeviceAvailability | undefined = support[lang];
+  const hasApi = useSyncExternalStore(noSubscribe, hasOnDeviceApi, onServer);
   const recognition = useRef<SpeechRecognitionLike | null>(null);
   const callbacks = useRef({ onText, onError });
   callbacks.current = { onText, onError };
 
-  // Only looks for the API (no call into it): the availability check waits for a press.
-  useEffect(() => {
-    setHasApi(enabled && typeof recognitionConstructor()?.available === 'function');
-    setAvailability(null);
-    return () => recognition.current?.abort();
-  }, [enabled, lang]);
+  useEffect(() => () => recognition.current?.abort(), [enabled, lang]);
 
   const listen = (Recognition: SpeechRecognitionConstructor) => {
     const instance = new Recognition();
@@ -127,65 +132,58 @@ export function useDictation(
     };
     instance.onend = () => {
       recognition.current = null;
-      setStatus('idle');
+      setDictation('idle');
     };
     recognition.current = instance;
-    setStatus('listening');
+    setDictation('listening', { [lang]: 'available' });
     instance.start();
   };
 
-  const fail = (error: unknown) => {
-    setStatus('idle');
+  /** Ends on a failure; `support`: what it showed of the device (an install refused). */
+  const fail = (error: unknown, support?: OnDeviceAvailability) => {
+    setDictation('idle', support && { [lang]: support });
     callbacks.current.onError(error instanceof Error ? error : new Error(String(error)));
   };
 
   /** Downloads the language pack when needed, then listens. */
   const prepare = (Recognition: SpeechRecognitionConstructor, result: OnDeviceAvailability) => {
-    setAvailability(result);
-    if (result === 'unavailable') {
-      setStatus('idle');
-      return;
-    }
     if (result === 'available') {
       listen(Recognition);
       return;
     }
-    if (!Recognition.install) {
-      setAvailability('unavailable');
-      setStatus('idle');
+    if (result === 'unavailable' || !Recognition.install) {
+      setDictation('idle', { [lang]: 'unavailable' });
       return;
     }
-    setStatus('installing');
+    setDictation('installing', { [lang]: result });
     Recognition.install({ langs: [lang], processLocally: true }).then(
       (installed) => {
         if (!installed) {
-          setAvailability('unavailable');
-          fail(new Error(`Dictation: the ${lang} language pack could not be installed`));
+          fail(new Error(`Dictation: the ${lang} language pack could not be installed`), 'unavailable');
           return;
         }
-        setAvailability('available');
         listen(Recognition);
       },
-      fail
+      (error: unknown) => fail(error)
     );
   };
 
   const toggle = () => {
     const Recognition = recognitionConstructor();
-    if (!Recognition?.available) return;
+    if (!enabled || !Recognition?.available) return;
     if (status === 'listening') {
       recognition.current?.stop();
       return;
     }
     if (status !== 'idle') return;
-    if (availability !== null) {
+    if (availability !== undefined) {
       prepare(Recognition, availability === 'downloading' ? 'downloadable' : availability);
       return;
     }
-    setStatus('checking');
+    setDictation('checking');
     Recognition.available({ langs: [lang], processLocally: true }).then(
       (result) => prepare(Recognition, result),
-      fail
+      (error: unknown) => fail(error)
     );
   };
 

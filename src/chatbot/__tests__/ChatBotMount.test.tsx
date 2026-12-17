@@ -1,15 +1,15 @@
 // @vitest-environment happy-dom
 // packages/features/ai/src/chatbot/__tests__/ChatBotMount.test.tsx
-// The launcher is in the server HTML and the hydration pass (same output, no pop-in); the bot's
-// chunk and the panel's load on intent only.
+// Nothing of the bot while the page loads (neither in the server HTML nor requested); then its
+// code, then a launcher that works at its first press.
 
-import { act, cleanup, fireEvent, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { hydrateRoot } from 'react-dom/client';
 import { renderToString } from 'react-dom/server';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppConfigContext, FEATURE_STATUS, useOverlayStore } from '@donotdev/core';
-import type { AppConfig } from '@donotdev/core';
+import type { AppConfig, ListResult } from '@donotdev/core';
 
 const loaded = vi.hoisted(() => ({
   bot: vi.fn(),
@@ -36,9 +36,17 @@ import { registerChatbotLauncher } from '../host';
 import { ChatBotMount } from '../ChatBotMount';
 import { useChatbotStore } from '../store/store';
 
-// Module factories run once per file: the tests that assert "not loaded yet" come first, then the
-// one that triggers the first load (a prefetch); later tests only check what mounts.
+// Module factories run once per file: the tests that assert "not loaded yet" come first; later
+// tests only check what mounts.
 const LAUNCHER = '[data-chatbot-launcher]';
+
+const LIST: ListResult = {
+  contextId: 'ctx-1',
+  capabilities: [],
+  welcome: { text: 'Hello' },
+  typing: true,
+  settings: { invalidAnswerLimit: 3, textMax: 300, historyItemsMax: 3, historyTextMax: 100, formats: {} },
+};
 
 const withBot = (children: ReactNode, chatbot: AppConfig['ai'] = { chatbot: { bot: 'shop' } }) => (
   <AppConfigContext.Provider value={{ ai: chatbot }}>{children}</AppConfigContext.Provider>
@@ -55,7 +63,7 @@ beforeEach(() => {
       <svg data-avatar={placement} data-speaking={speaking} className="idle-motion" />
     ),
   });
-  useChatbotStore.setState({ busy: false, reloading: false, status: FEATURE_STATUS.INITIALIZING });
+  useChatbotStore.setState({ busy: false, reloading: false, list: null, status: FEATURE_STATUS.INITIALIZING });
   loaded.props = null;
 });
 
@@ -65,38 +73,26 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('ChatBotMount: the launcher is in the server HTML', () => {
-  it('the server render holds the launcher button: position, avatar, accessible name', () => {
-    const html = renderToString(withBot(<ChatBotMount />));
-    expect(html).toContain('dndev-floating-control');
-    expect(html).toContain('data-placement="bottom-end"');
-    expect(html).toContain('data-chatbot-launcher');
-    expect(html).toContain('<svg data-avatar="launcher" data-speaking="false" class="idle-motion"');
-    expect(html).toMatch(/<button[^>]*aria-label="[^"]+"/);
-    expect(html).not.toContain('aria-busy');
-  });
+/** The bot rendered on a loaded page: its launcher is there. */
+async function renderBot() {
+  const view = render(withBot(<ChatBotMount />));
+  await waitFor(() => expect(document.querySelector(LAUNCHER)).not.toBeNull(), { timeout: 5000 });
+  return view;
+}
 
-  it('the server render loads neither the bot nor the panel', () => {
-    renderToString(withBot(<ChatBotMount />));
-    expect(loaded.bot).not.toHaveBeenCalled();
-    expect(loaded.window).not.toHaveBeenCalled();
-  });
-
-  it('hydrates the server HTML without a mismatch, keeping the same button', async () => {
+describe('ChatBotMount: nothing of the bot while the page loads', () => {
+  it('the server HTML holds nothing of it; the page hydrates without a mismatch', async () => {
     const html = renderToString(withBot(<ChatBotMount />));
+    expect(html).toBe('');
+    vi.spyOn(document, 'readyState', 'get').mockReturnValue('interactive');
     const host = document.createElement('div');
     document.body.append(host);
-    host.innerHTML = html;
-    const button = host.querySelector(LAUNCHER);
-    expect(button).not.toBeNull();
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     let root: ReturnType<typeof hydrateRoot> | undefined;
     await act(async () => {
       root = hydrateRoot(host, withBot(<ChatBotMount />));
     });
     expect(error).not.toHaveBeenCalled();
-    expect(host.querySelector(LAUNCHER)).toBe(button);
-    expect(host.querySelectorAll(LAUNCHER)).toHaveLength(1);
     act(() => root?.unmount());
     host.remove();
   });
@@ -105,56 +101,46 @@ describe('ChatBotMount: the launcher is in the server HTML', () => {
     expect(renderToString(<AppConfigContext.Provider value={{}}><ChatBotMount /></AppConfigContext.Provider>)).toBe('');
     expect(renderToString(withBot(<ChatBotMount />, { chatbot: { bot: 'shop', ui: 'none' } }))).toBe('');
   });
-});
 
-describe('ChatBotMount: the bot loads on intent', () => {
-  it('nothing loads while the visitor does nothing', async () => {
-    render(withBot(<ChatBotMount />));
+  it("nothing loads before the page's load event; after it the bot runs and its launcher shows, the window's code in", async () => {
+    vi.spyOn(document, 'readyState', 'get').mockReturnValue('interactive');
+    const view = render(withBot(<ChatBotMount />));
     await settle();
-    expect(document.querySelector(LAUNCHER)).not.toBeNull();
+    expect(document.querySelector(LAUNCHER)).toBeNull();
     expect(loaded.bot).not.toHaveBeenCalled();
     expect(loaded.window).not.toHaveBeenCalled();
-  });
-
-  it('pointing at the launcher prefetches the chunks without mounting the bot', async () => {
-    const view = render(withBot(<ChatBotMount />));
-    fireEvent.pointerEnter(document.querySelector(LAUNCHER) as Element);
-    await settle();
+    act(() => void window.dispatchEvent(new Event('load')));
+    await waitFor(() => expect(document.querySelector(LAUNCHER)).not.toBeNull(), { timeout: 5000 });
+    const button = document.querySelector(LAUNCHER);
+    expect(button?.getAttribute('aria-label')).toBeTruthy();
+    expect(button?.querySelector('[data-avatar=launcher]')?.getAttribute('data-speaking')).toBe('false');
     expect(loaded.bot).toHaveBeenCalledTimes(1);
     expect(loaded.window).toHaveBeenCalledTimes(1);
-    expect(view.queryByTestId('bot-runtime')).toBeNull();
+    expect(view.queryByTestId('bot-runtime')).not.toBeNull();
   });
+});
 
-  it('the first tap opens a sized placeholder panel at once, the typing dots in it, and mounts the bot', async () => {
-    const view = render(withBot(<ChatBotMount />));
+describe('ChatBotMount: the launcher works as soon as it shows', () => {
+  it('a press opens the placeholder panel in the same render, the typing dots in it', async () => {
+    await renderBot();
     fireEvent.click(document.querySelector(LAUNCHER) as Element);
-    // Same render pass: the launcher gave way to the placeholder panel (no blank gap).
     expect(document.querySelector(LAUNCHER)).toBeNull();
     const shell = document.querySelector('.dndev-chatbot-panel');
     expect(shell?.getAttribute('aria-busy')).toBe('true');
     // owner rule 2026-12-10: the typing dots where the window draws them, nothing else in the log
     expect(shell?.querySelectorAll('[role="img"]')).toHaveLength(1);
     expect(shell?.querySelector('article')).toBeNull();
-    await settle();
-    expect(view.queryByTestId('bot-runtime')).not.toBeNull();
     // The real panel announces itself: the placeholder leaves.
     act(() => loaded.props?.onPanelMounted(true));
     expect(document.querySelector('.dndev-chatbot-panel')).toBeNull();
   });
 
-  it('openChat() from anywhere is an intent too', async () => {
+  it('openChat() from the page loads the bot at once, without waiting for the page', async () => {
+    vi.spyOn(document, 'readyState', 'get').mockReturnValue('interactive');
     const view = render(withBot(<ChatBotMount />));
     act(() => useOverlayStore.getState().openChat());
     await settle();
     expect(view.queryByTestId('bot-runtime')).not.toBeNull();
-  });
-
-  it('preloadAfterMs loads the bot without a tap (a host teaser needs it)', async () => {
-    registerChatbotLauncher({ preloadAfterMs: 0 });
-    const view = render(withBot(<ChatBotMount />));
-    await settle();
-    expect(view.queryByTestId('bot-runtime')).not.toBeNull();
-    expect(document.querySelector(LAUNCHER)).not.toBeNull();
   });
 
   it('headless: no launcher, the bot loads at once', async () => {
@@ -166,12 +152,16 @@ describe('ChatBotMount: the bot loads on intent', () => {
 
   it('the launcher: speaking while the bot answers, disabled with dots while a user change reloads, a teaser', async () => {
     const onOpen = vi.fn();
-    render(withBot(<ChatBotMount />));
+    await renderBot();
     const button = document.querySelector<HTMLButtonElement>(LAUNCHER);
     const speaking = () => document.querySelector('[data-avatar=launcher]')?.getAttribute('data-speaking');
     expect(speaking()).toBe('false');
+    // the first list, read in the background: the launcher is at rest
+    act(() => useChatbotStore.setState({ busy: true, list: null }));
+    expect(speaking()).toBe('false');
+    expect(button?.disabled).toBe(false);
     // the bot answers: the avatar speaks, the launcher stays usable
-    act(() => useChatbotStore.setState({ busy: true }));
+    act(() => useChatbotStore.setState({ busy: true, list: LIST }));
     expect(speaking()).toBe('true');
     expect(button?.disabled).toBe(false);
     expect(button?.getAttribute('aria-busy')).toBeNull();
@@ -181,23 +171,18 @@ describe('ChatBotMount: the bot loads on intent', () => {
     expect(button?.disabled).toBe(true);
     expect(button?.getAttribute('aria-busy')).toBe('true');
     act(() => useChatbotStore.setState({ busy: false, reloading: false }));
-    act(() => useOverlayStore.getState().openChat());
-    await settle();
-    act(() => useOverlayStore.getState().closeAll());
     act(() => loaded.props?.onTeaser({ text: 'Need help?', onOpen, onDismiss: () => {} }));
     fireEvent.click(document.body.querySelector('button[aria-controls]:not([data-chatbot-launcher])') as Element);
     expect(onOpen).toHaveBeenCalledTimes(1);
   });
 
-  it("the server's list cannot be read for this visitor: an open panel closes, the launcher goes away", async () => {
+  it("the server's list cannot be read for this visitor: the panel stays open (the window says so), the launcher stays", async () => {
     render(withBot(<ChatBotMount />));
     act(() => useOverlayStore.getState().openChat());
     await settle();
     act(() => useChatbotStore.setState({ status: FEATURE_STATUS.ERROR }));
-    expect(useOverlayStore.getState().isChatOpen).toBe(false);
-    expect(document.querySelector(LAUNCHER)).toBeNull();
-    // a later read (a user change) brings it back
-    act(() => useChatbotStore.setState({ status: FEATURE_STATUS.READY }));
+    expect(useOverlayStore.getState().isChatOpen).toBe(true);
+    act(() => useOverlayStore.getState().closeChat());
     expect(document.querySelector(LAUNCHER)).not.toBeNull();
   });
 });

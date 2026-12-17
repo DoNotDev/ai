@@ -3,8 +3,9 @@
 
 /**
  * @fileoverview ChatPanelShell
- * @description The placeholder panel the launcher shows between the first tap and the real window
- * (the bot's code, the visitor's release and the window's own chunk load on intent). Same frame,
+ * @description The placeholder panel the launcher shows between the press and the real window
+ * (the window takes over once the server's first list is in, its header then final: usually at
+ * once, the list being read in the background). Same frame,
  * size and surfaces as the window (`panelFrame`): header with the avatar and a close button, the
  * transcript's wallpaper with the bot's typing dots where the window draws them, and the typing
  * bar's height, so the real window takes over in place with no jump. Owner rule 2026-12-10: the
@@ -21,6 +22,7 @@ import { Button, Stack, VisuallyHidden } from '@donotdev/components';
 
 import { COMPACT_QUERY } from './helpers';
 import {
+  FIELD_HEIGHT,
   PANEL_CLASS,
   avatarSmallStyle,
   botBubbleStyle,
@@ -78,11 +80,14 @@ const DOT_STYLES = [
   { ...dotBase, animationDelay: '0.3s' },
 ] as const;
 
-/** The typing bar's empty field and its round button, without their controls (the window's own). */
+/**
+ * The typing bar's empty field (the window's field height, `FIELD_HEIGHT`: the dots stay in place
+ * when the window takes over) and its round button, without their controls (the window's own).
+ */
 const fieldPlaceholderStyle = {
   flex: '1 1 auto',
-  minHeight: 'var(--touch-target)',
-  borderRadius: 'calc(var(--touch-target) / 2)',
+  minHeight: FIELD_HEIGHT,
+  borderRadius: 'calc(var(--chat-control) / 2)',
   background: 'var(--card)',
 } as const;
 const buttonPlaceholderStyle = {
