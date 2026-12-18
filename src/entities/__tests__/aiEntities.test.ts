@@ -20,12 +20,14 @@ import { AI_LIMITS, AI_PROBLEM_PHOTOS, BotSettingsSchema, EDITABLE } from '@dono
 import {
   aiBotEntity,
   aiBotVersionEntity,
+  aiConsoleEntities,
   aiContextEntity,
   aiConversationView,
   aiFaqEntryEntity,
   aiReportEntity,
   aiTaskEntity,
   aiTurnEntity,
+  tenantAIEntities,
 } from '../index';
 
 const entities = [
@@ -329,8 +331,9 @@ describe('ai_* entities', () => {
     expect(bots).toContain("make_interval(days => (b.published->>'retentionDays')::integer)");
   });
 
-  it('labels are the names and values, never ai text keys (no screen renders these tables)', () => {
-    for (const entity of entities)
+  it('faq entry labels are the texts the console shows; the other tables, which no screen renders, keep names and values', () => {
+    expect(aiFaqEntryEntity.fields.question.label).toBe('ai:capability.faqEntries.output.entries.fields.question.title');
+    for (const entity of entities.filter((own) => own !== aiFaqEntryEntity))
       for (const field of Object.values(entity.fields as Record<string, { label: string; validation?: { options?: unknown } }>)) {
         expect(field.label).not.toMatch(/^ai:/);
         const options = Array.isArray(field.validation?.options) ? (field.validation.options as { label: string }[]) : [];
@@ -354,5 +357,55 @@ describe('test turns (the admin test mode)', () => {
     const body = (name: string) => functions.find((f) => f.name === name)!.body;
     expect(body('ai_turn_stats')).toContain('AND test IS NOT TRUE');
     expect(body('ai_turn_unanswered')).toContain('AND t.test IS NOT TRUE');
+  });
+});
+
+describe('tenantAIEntities', () => {
+  const tenant = tenantAIEntities({ provider: 'tenant' });
+  const names = Object.keys(aiConsoleEntities) as (keyof typeof aiConsoleEntities)[];
+
+  it("the console's entities, each row its bot's tenant: the tenant's members where the app's admins were", () => {
+    expect(Object.keys(tenant)).toEqual(names);
+    for (const name of names) {
+      const own = aiConsoleEntities[name];
+      const scoped = tenant[name];
+      expect(scoped.collection, name).toBe(own.collection);
+      expect(scoped.scope, name).toEqual({ field: 'bot', provider: 'tenant' });
+      // the server's operations stay the server's
+      for (const [operation, audience] of Object.entries(own.access))
+        expect(scoped.access, `${name}.${operation}`).toHaveProperty(
+          operation,
+          audience === 'admin' ? { tenantRole: true } : audience
+        );
+      // the tenant is chosen at create, never moved
+      expect(scoped.fields.bot, name).toMatchObject({
+        editable: EDITABLE.CREATE_ONLY,
+        validation: { required: true, maxLength: own.fields.bot.validation.maxLength },
+      });
+    }
+  });
+
+  it('the same fields and rules, none left to admins; the framework entities untouched', () => {
+    for (const name of names) {
+      const own: Record<string, { visibility?: unknown; validation?: unknown }> = aiConsoleEntities[name].fields;
+      const scoped: typeof own = tenant[name].fields;
+      expect(Object.keys(scoped).sort(), name).toEqual(Object.keys(own).sort());
+      // (`status` is the framework's, admins only on every entity)
+      for (const [field, { visibility }] of Object.entries(scoped))
+        if (field !== 'status') expect(visibility, `${name}.${field}`).not.toBe('admin');
+      expect(aiConsoleEntities[name], name).not.toHaveProperty('scope');
+    }
+    // the settings keep their whole-document check
+    expect(tenant.aiBotEntity.fields.draft.validation).toEqual(aiBotEntity.fields.draft.validation);
+    expect(tenant.aiBotEntity.uniqueKeys).toEqual([{ fields: ['bot'] }]);
+  });
+
+  it("the conversations view reads the visitor's account as its caller: a signed-in user gets that column", () => {
+    expect(tenant.aiTurnEntity.sql!.startsWith(aiTurnEntity.sql!)).toBe(true);
+    expect(tenant.aiTurnEntity.sql!.slice(aiTurnEntity.sql!.length).trim()).toBe(
+      'GRANT SELECT (created_by_id) ON public."ai_turns" TO dndev_user;'
+    );
+    for (const name of names.filter((n) => n !== 'aiTurnEntity'))
+      expect(tenant[name].sql, name).toBe(aiConsoleEntities[name].sql ?? '');
   });
 });

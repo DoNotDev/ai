@@ -32,9 +32,12 @@
  * Idempotency keys are the framework's (`idempotency` table, `@donotdev/functions`). Every SQL
  * function refuses any role but `service_role` from inside (`ai_assert_service_role`).
  *
+ * An app with one bot per tenant defines the tables the console reads again, limited to the
+ * tenant's members: {@link tenantAIEntities}.
+ *
  * Server-safe: no React, no window.
  *
- * @version 0.3.1
+ * @version 0.4.0
  * @since 0.3.3
  * @author AMBROISE PARK Consulting
  */
@@ -59,9 +62,11 @@ import {
   REMOVED_STATUS,
   SERVER_ONLY,
   SERVER_ONLY_ACCESS,
+  TECHNICAL_FIELD_NAMES,
   UUID_PATTERN,
   viewSchema,
 } from '@donotdev/core';
+import type { BusinessEntity, EntityAccessConfig, EntityField } from '@donotdev/core';
 
 /** Longest bot id, capability name, account id and code stored. */
 const NAME_MAX = 120;
@@ -829,6 +834,10 @@ CREATE TRIGGER ${AI_STORAGE.FAQ}_fed_guard
   FOR EACH ROW EXECUTE FUNCTION public.ai_faq_fed_guard();
 `;
 
+/** The entry's texts, shared with the `faqEntries` capability (the console's Script section lists and edits these rows). */
+const FAQ_LABELS = 'ai:capability.faqEntries.output.entries.fields';
+const faqLabel = (key: string) => `${FAQ_LABELS}.${key}.title`;
+
 /**
  * A faq entry (`FaqRow`): a question, its answer and follow-up actions (other entries,
  * capabilities: a guided tour), per bot and language, readable by callers holding `permission`
@@ -843,14 +852,18 @@ export const aiFaqEntryEntity = defineEntity({
   listFields: ['language', 'key', 'question', 'permission', 'feeder'],
   fields: {
     bot: field('bot', 'text', 'admin', { required: true, minLength: 1, maxLength: NAME_MAX }, true),
-    feeder: select('feeder', AI_FAQ_FEEDERS, 'admin', false),
-    language: field('language', 'text', 'admin', { required: true, minLength: 2, maxLength: 35 }, true),
-    key: field('key', 'text', 'admin', { required: true, minLength: 1, maxLength: AI_FAQ.KEY_MAX }, true),
-    question: field('question', 'text', 'admin', { required: true, minLength: 1, maxLength: AI_FAQ.QUESTION_MAX }, true),
-    answer: field('answer', 'textarea', 'admin', { required: true, minLength: 1, maxLength: AI_FAQ.ANSWER_MAX }, true),
-    permission: field('permission', 'text', 'admin', { minLength: 1, maxLength: NAME_MAX }, true),
-    actions: field('actions', 'array', 'admin', undefined, true),
-    source: field('source', 'text', 'admin', { minLength: 1, maxLength: AI_FAQ.SOURCE_MAX }),
+    feeder: {
+      ...select('feeder', AI_FAQ_FEEDERS, 'admin', false),
+      label: faqLabel('feeder'),
+      validation: { options: AI_FAQ_FEEDERS.map((value) => ({ value, label: `${FAQ_LABELS}.feeder.options.${value}` })) },
+    },
+    language: { ...field('language', 'text', 'admin', { required: true, minLength: 2, maxLength: 35 }, true), label: faqLabel('language') },
+    key: { ...field('key', 'text', 'admin', { required: true, minLength: 1, maxLength: AI_FAQ.KEY_MAX }, true), label: faqLabel('key') },
+    question: { ...field('question', 'text', 'admin', { required: true, minLength: 1, maxLength: AI_FAQ.QUESTION_MAX }, true), label: faqLabel('question') },
+    answer: { ...field('answer', 'textarea', 'admin', { required: true, minLength: 1, maxLength: AI_FAQ.ANSWER_MAX }, true), label: faqLabel('answer') },
+    permission: { ...field('permission', 'text', 'admin', { minLength: 1, maxLength: NAME_MAX }, true), label: faqLabel('permission') },
+    actions: { ...field('actions', 'array', 'admin', undefined, true), label: faqLabel('actions') },
+    source: { ...field('source', 'text', 'admin', { minLength: 1, maxLength: AI_FAQ.SOURCE_MAX }), label: faqLabel('source') },
     hash: field('hash', 'text', 'admin', { minLength: 64, maxLength: 64 }),
   },
   access: { create: 'admin', read: 'admin', update: 'admin', delete: 'admin' },
@@ -913,3 +926,85 @@ export const aiReportEntity = defineEntity({
   access: { create: SERVER_ONLY, read: 'admin', update: 'admin', delete: SERVER_ONLY },
   sql: REPORTS_SQL,
 });
+
+/**
+ * The entities the admin console reads and writes, by export name: the framework's own, for the
+ * app's admins. {@link tenantAIEntities} gives the same ones for an app with one bot per tenant.
+ */
+export const aiConsoleEntities = {
+  aiTurnEntity,
+  aiTaskEntity,
+  aiBotEntity,
+  aiBotVersionEntity,
+  aiFaqEntryEntity,
+  aiReportEntity,
+};
+
+/** The entities of the admin console ({@link aiConsoleEntities}, {@link tenantAIEntities}). */
+export type AIConsoleEntities = typeof aiConsoleEntities;
+
+/** An operation's audience in a tenant app: what admins may do, the tenant's members may too. */
+const tenantAudience = <A extends EntityAccessConfig[keyof EntityAccessConfig]>(audience: A): A | { tenantRole: true } =>
+  audience === 'admin' ? { tenantRole: true } : audience;
+
+/** `entity` with its rows limited to their tenant (`bot`) and open to its members. */
+function tenantEntity<E extends BusinessEntity>(entity: E, provider: string, sql = ''): E {
+  const technical: ReadonlySet<string> = new Set(TECHNICAL_FIELD_NAMES);
+  const { access = {} } = entity;
+  const defined = defineEntity({
+    ...entity,
+    scope: { field: 'bot', provider },
+    fields: Object.fromEntries(
+      Object.entries(entity.fields as Record<string, EntityField>)
+        .filter(([key]) => !technical.has(key))
+        // a column grant; which rows is the access below
+        .map(([key, own]) => [key, own.visibility === 'admin' ? { ...own, visibility: 'user' } : own])
+    ),
+    access: {
+      create: tenantAudience(access.create),
+      read: tenantAudience(access.read),
+      update: tenantAudience(access.update),
+      delete: tenantAudience(access.delete),
+    },
+    sql: `${entity.sql ?? ''}${sql}`,
+  });
+  // why: the same fields and values, so the same rows; only who reads them changes, which the
+  // literal type of the framework's own entity does not follow
+  return defined as unknown as E;
+}
+
+/**
+ * The console's entities for an app with one bot per tenant, the bot's id being the tenant's
+ * (`createTenantAIFunction`): each row belongs to its bot's tenant, the tenant's members
+ * (`dndev_memberships`) do on their own rows what the app's admins do on all of them. The app
+ * exports them from its `entities/` (they replace the framework's in `dn generate sql` and in its
+ * `crud` function) and gives them to the console (`ChatbotConsoleTemplate`, `entities`).
+ *
+ * @param options - `provider`: the app's scope provider giving the open tenant's id
+ *   (`registerScopeProvider`)
+ * @returns The entities, by the framework's export names
+ *
+ * @example
+ * ```typescript
+ * // entities/ai.ts
+ * import { tenantAIEntities } from '@donotdev/ai/entities';
+ *
+ * export const { aiTurnEntity, aiTaskEntity, aiBotEntity, aiBotVersionEntity, aiFaqEntryEntity, aiReportEntity } =
+ *   tenantAIEntities({ provider: 'tenant' });
+ * ```
+ */
+export function tenantAIEntities({ provider }: { provider: string }): AIConsoleEntities {
+  return {
+    aiTurnEntity: tenantEntity(
+      aiTurnEntity,
+      provider,
+      // the conversations view reads the visitor's account with its caller's rights
+      `\nGRANT SELECT (created_by_id) ON public."${AI_STORAGE.TURNS}" TO dndev_user;\n`
+    ),
+    aiTaskEntity: tenantEntity(aiTaskEntity, provider),
+    aiBotEntity: tenantEntity(aiBotEntity, provider),
+    aiBotVersionEntity: tenantEntity(aiBotVersionEntity, provider),
+    aiFaqEntryEntity: tenantEntity(aiFaqEntryEntity, provider),
+    aiReportEntity: tenantEntity(aiReportEntity, provider),
+  };
+}
